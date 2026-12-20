@@ -218,6 +218,20 @@ global.resetActiveUsers = function (groupJid) {
 const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 
 //=======================================================================================================================
+// client.user.id can be device-specific (254...:12@s.whatsapp.net) or a LID;
+// sending to it directly now returns bad-request. Always use the plain
+// phone-number JID for messages to self.
+function getSelfJid() {
+    const candidates = [client?.user?.phoneNumber, client?.user?.id];
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.endsWith('@s.whatsapp.net')) {
+            return candidate.split(':')[0] + '@s.whatsapp.net';
+        }
+    }
+    const digits = String(dev || '').replace(/\D/g, '');
+    return digits ? `${digits}@s.whatsapp.net` : client?.user?.id;
+}
+
 const scheduleMessage = () => {
     // Track last send time to prevent spam
     let lastSendTime = 0;
@@ -250,10 +264,10 @@ const scheduleMessage = () => {
                 const sent = await sendMediaWithCaption(mediaUrl, messageText);
                 if (!sent) {
                     // Media download/send failed - fall back to text-only
-                    await client.sendMessage(client.user.id, { text: messageText });
+                    await client.sendMessage(getSelfJid(), { text: messageText });
                 }
             } else {
-                await client.sendMessage(client.user.id, { text: messageText });
+                await client.sendMessage(getSelfJid(), { text: messageText });
             }
 
             lastSendTime = currentTime; // Update last send time
@@ -299,13 +313,13 @@ const scheduleMessage = () => {
             const fileName = path.basename(new URL(mediaUrl).pathname) || 'file';
 
             if (mimetype.startsWith('image/')) {
-                await client.sendMessage(client.user.id, {
+                await client.sendMessage(getSelfJid(), {
                     image: buffer,
                     mimetype,
                     caption
                 });
             } else if (mimetype.startsWith('video/')) {
-                await client.sendMessage(client.user.id, {
+                await client.sendMessage(getSelfJid(), {
                     video: buffer,
                     mimetype,
                     caption
@@ -313,8 +327,8 @@ const scheduleMessage = () => {
             } else if (mimetype.startsWith('audio/')) {
                 // Audio messages don't support captions in WhatsApp, so
                 // send the text first, then the audio.
-                await client.sendMessage(client.user.id, { text: caption });
-                await client.sendMessage(client.user.id, {
+                await client.sendMessage(getSelfJid(), { text: caption });
+                await client.sendMessage(getSelfJid(), {
                     audio: buffer,
                     mimetype,
                     ptt: false
@@ -323,8 +337,8 @@ const scheduleMessage = () => {
                 // Covers everything else - pdf, vcf, docx, zip, etc.
                 // Send the text first, then the document (no duplicate
                 // caption since the text already went out separately).
-                await client.sendMessage(client.user.id, { text: caption });
-                await client.sendMessage(client.user.id, {
+                await client.sendMessage(getSelfJid(), { text: caption });
+                await client.sendMessage(getSelfJid(), {
                     document: buffer,
                     mimetype,
                     fileName
@@ -3970,9 +3984,9 @@ const chalk = require('chalk');
 
     KeithLogger.success("✅ silva md is active , enjoy 😀");
     reconnectAttempts = 0;
-    startAutoBio();
-    botExpirationDate();
-    scheduleMessage();
+    Promise.resolve(startAutoBio()).catch(err => KeithLogger.warning(`AutoBio error: ${err.message}`));
+    try { botExpirationDate(); } catch (err) { KeithLogger.warning(`Bot expiration error: ${err.message}`); }
+    try { scheduleMessage(); } catch (err) { KeithLogger.warning(`Schedule message error: ${err.message}`); }
 
         setTimeout(async () => {
             try {
@@ -3994,7 +4008,7 @@ const chalk = require('chalk');
 `;
 
                 await client.sendMessage(
-                    client.user.id,
+                    getSelfJid(),
                     {
                         text: connectionMsg
                     },
