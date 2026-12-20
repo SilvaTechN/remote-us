@@ -11,6 +11,7 @@ const {
     getContentType,
     fetchLatestBaileysVersion,
     fetchLatestWaWebVersion,
+    resolveJid,
     useMultiFileAuthState,
     makeCacheableSignalKeyStore,
     jidDecode
@@ -2183,7 +2184,7 @@ function createStatusReactor(client, {
     getSettings, state = new Map(),
     now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     random = Math.random, onError = () => {}, onDiagnostic = () => {},
-    minInterval = 2000, maxPerMinute = 15, maxAttempts = 3, ackTimeout = 15000
+    minInterval = 2000, maxPerMinute = 15, maxAttempts = 4, ackTimeout = 15000
 }) {
     const pending = new Map();
     const acknowledgements = new Map();
@@ -2309,6 +2310,24 @@ function createStatusReactor(client, {
                 target = await routingJid(target);
                 self = await routingJid(self);
                 if (target === self) return;
+                // Resolve author's phone-number JID for fallback strategies:
+                // LID-only status reactions can fail with 500 bad-request.
+                if (!record.pn) {
+                    record.pn = phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
+                        phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) || null;
+                    if (!record.pn && target.endsWith('@lid')) {
+                        try {
+                            const resolved = typeof resolveJid === 'function'
+                                ? await resolveJid(client, { key }, target).catch(() => null)
+                                : await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null);
+                            record.pn = phoneJid(resolved) || accountJid(resolved);
+                            if (record.pn && !record.pn.endsWith('@s.whatsapp.net')) record.pn = null;
+                        } catch (_) {}
+                    }
+                    console.log(`[AutoStatus:like] author=${author} target=${target} pn=${record.pn || 'none'} attempt=${attempt}`);
+                }
+                const selfPn = accountJid(client.user?.phoneNumber) ||
+                    (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
                 const emojis = String(settings.statusLikeEmojis || '👍')
                     .split(',').map(emoji => emoji.trim()).filter(Boolean);
                 if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
@@ -2316,12 +2335,30 @@ function createStatusReactor(client, {
                 sentAt.push(lastAttempt);
                 onDiagnostic('like', 'attempt');
                 acknowledgement = expectAck(record.messageId);
-                const result = await client.sendMessage(STATUS_JID, {
-                    react: { key: { ...key }, text: record.emoji }
-                }, {
+                // Attempt 1: working-script format (LID list).
+                // Attempt 2: PN participant, no statusJidList.
+                // Attempt 3: PN list + PN participant.
+                // Attempt 4: original key, no statusJidList.
+                let reactKey = { ...key };
+                let sendOptions = {
                     statusJidList: [...new Set([target, self])],
                     messageId: record.messageId
-                });
+                };
+                if (attempt === 2 && record.pn) {
+                    reactKey = { ...key, participant: record.pn, participantPn: record.pn };
+                    sendOptions = { messageId: record.messageId };
+                } else if (attempt === 3 && record.pn) {
+                    reactKey = { ...key, participant: record.pn, participantPn: record.pn };
+                    sendOptions = {
+                        statusJidList: [...new Set([record.pn, selfPn].filter(Boolean))],
+                        messageId: record.messageId
+                    };
+                } else if (attempt >= 4 || (attempt > 1 && !record.pn)) {
+                    sendOptions = { messageId: record.messageId };
+                }
+                const result = await client.sendMessage(STATUS_JID, {
+                    react: { key: reactKey, text: record.emoji }
+                }, sendOptions);
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
                 await acknowledgement.promise;
                 record.done = true;
@@ -4029,7 +4066,7 @@ const chalk = require('chalk');
                 await client.sendMessage(getSelfJid(), { text: connectionMsg });
                 KeithLogger.info("Startup message sent successfully");
             } catch (err) {
-                KeithLogger.error("Post-connection setup error:", err);
+                KeithLogger.error("Post-connection setup error:", err?.stack || err);
             }
         }, 5000);
     }
