@@ -2311,14 +2311,19 @@ function createStatusReactor(client, {
                 // Resolve author's phone-number JID for fallback strategies:
                 // LID-only status reactions can fail with 500 bad-request.
                 if (!record.pn) {
-                    record.pn = phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
+                    const ownPn = accountJid(client.user?.phoneNumber) ||
+                        (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
+                    const ownLid2 = accountJid(client.user?.lid);
+                    if (author === ownLid2 || author === ownPn || target === ownLid2) record.pn = ownPn;
+                    record.pn = record.pn || phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
                         phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) || null;
                     if (!record.pn && target.endsWith('@lid')) {
                         try {
                             const resolved = typeof resolveJid === 'function'
                                 ? await resolveJid(client, { key }, target).catch(() => null)
                                 : await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null);
-                            record.pn = phoneJid(resolved) || accountJid(resolved);
+                            console.log(`[AutoStatus:like] pn-resolve raw=${JSON.stringify(resolved)}`);
+                            record.pn = phoneJid(resolved?.jid || resolved) || accountJid(resolved?.jid || resolved);
                             if (record.pn && !record.pn.endsWith('@s.whatsapp.net')) record.pn = null;
                         } catch (_) {}
                     }
@@ -2343,14 +2348,15 @@ function createStatusReactor(client, {
                     messageId: record.messageId
                 };
                 if (attempt === 2 && record.pn) {
-                    reactKey = { ...key, participant: record.pn, participantPn: record.pn };
-                    sendOptions = { messageId: record.messageId };
-                } else if (attempt === 3 && record.pn) {
+                    // PN list first: no-list reactions ack but may not display.
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = {
                         statusJidList: [...new Set([record.pn, selfPn].filter(Boolean))],
                         messageId: record.messageId
                     };
+                } else if (attempt === 3 && record.pn) {
+                    reactKey = { ...key, participant: record.pn, participantPn: record.pn };
+                    sendOptions = { messageId: record.messageId };
                 } else if (attempt >= 4 || (attempt > 1 && !record.pn)) {
                     sendOptions = { messageId: record.messageId };
                 }
