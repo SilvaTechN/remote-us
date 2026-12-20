@@ -2438,6 +2438,7 @@ async function startKeith() {
 
         let version;
         try {
+            if (typeof fetchLatestWaWebVersion !== 'function') throw new Error('fetchLatestWaWebVersion unavailable');
             const live = await fetchLatestWaWebVersion();
             version = live.version;
         } catch {
@@ -2453,9 +2454,11 @@ async function startKeith() {
         const keithSock = {
             version,
             logger: pino({ level: "silent" }),
+            // keithbaileys builds differ: some export Browsers helpers,
+            // others do not. Fall back to plain browser tuples.
             browser: state.creds.registered
-                ? Browsers.android('13')
-                : Browsers.ubuntu('Chrome'),
+                ? (typeof Browsers?.android === 'function' ? Browsers.android('13') : ['Android', '13', ''])
+                : (typeof Browsers?.ubuntu === 'function' ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '20.0.04']),
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" }))
