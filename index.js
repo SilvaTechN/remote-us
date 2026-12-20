@@ -2390,6 +2390,7 @@ function createStatusReactor(client, {
 function attachStatusStanzaListener(client, handlers = []) {
     if (typeof client.ws?.on !== 'function') return () => {};
     const onStatus = node => {
+        console.log(`[AutoStatus] CB:status stanza received id=${node?.attrs?.id || 'unknown'} participant=${node?.attrs?.participant || node?.attrs?.from || 'unknown'}`);
         for (const handler of handlers) {
             try {
                 const result = handler?.handleStatusStanza?.(node);
@@ -2411,7 +2412,8 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         console.error(`[AutoStatus:${stage}]`, describeStatusError(error));
 
 
-    const onDiagnostic = () => {};
+    const onDiagnostic = (stage, result) =>
+        console.log(`[AutoStatus:${stage}] ${result}`);
     const viewer = createStatusViewer(client, { getSettings, onError, onDiagnostic });
     const reactor = createStatusReactor(client, { getSettings, onError, onDiagnostic });
     const responder = createStatusResponder(client, { getSettings, onError, onDiagnostic });
@@ -2574,6 +2576,7 @@ async function startKeith() {
 
         try {
             attachStatusHandlers(client, { getSettings: getAutoStatusSettings });
+            console.log('[AutoStatus] engine attached (CB:status + messages.upsert)');
         } catch (statusErr) {
             console.error('[AutoStatus] failed to attach:', statusErr);
         }
