@@ -2051,17 +2051,15 @@ function statusPayload(message) {
 
 
 function statusEntry(msg, client, now = Date.now()) {
-    if (msg?.key?.remoteJid !== STATUS_JID || msg.key.fromMe || !msg.key.id) return null;
+    if (msg?.key?.remoteJid !== STATUS_JID || !msg.key.id) return null;
     if (!statusPayload(msg.message) &&
         !(!msg.message && [2, 'CIPHERTEXT'].includes(msg.messageStubType))) return null;
     const rawAuthor = msg.key.participant || msg.participant || msg.key.participantLid ||
         msg.key.participantPn;
     const author = accountJid(rawAuthor);
     if (!author) return null;
-    const own = [client.user?.id, client.user?.lid].map(accountJid).filter(Boolean);
     const aliases = [author, msg.key.participantAlt, msg.key.participantLid,
         msg.key.participantPn, msg.key.remoteJidAlt, msg.key.senderPn].map(accountJid).filter(Boolean);
-    if (aliases.some(jid => own.includes(jid))) return null;
     const timestamp = Number(msg.messageTimestamp || 0) * 1000;
     const expires = timestamp > 0 ? timestamp + DAY : now + DAY;
     if (expires <= now) return null;
@@ -2168,6 +2166,8 @@ function createStatusResponder(client, options) {
     return createStatusAction(client, {
         minInterval: 2000, ...options, setting: 'autoReplyStatus', stage: 'reply',
         perform: async (entry, settings) => {
+            const own = [client.user?.id, client.user?.lid].map(accountJid).filter(Boolean);
+            if (entry.aliases.some(jid => own.includes(jid))) return false;
             const text = settings.statusReplyText;
             if (typeof text !== 'string' || !text.trim()) return false;
             const recipient = entry.aliases.find(jid => jid.endsWith('@lid')) || entry.author;
@@ -2291,7 +2291,6 @@ function createStatusReactor(client, {
         }
         const own = accountJid(client.user?.id) || accountJid(client.user?.lid);
         const ownLid = accountJid(client.user?.lid);
-        if (author === own || author === ownLid || recipient === own) return;
 
         for (let attempt = 1; attempt <= maxAttempts && !stopped; attempt++) {
             let acknowledgement;
@@ -2309,7 +2308,6 @@ function createStatusReactor(client, {
                 if (!self) throw Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' });
                 target = await routingJid(target);
                 self = await routingJid(self);
-                if (target === self) return;
                 // Resolve author's phone-number JID for fallback strategies:
                 // LID-only status reactions can fail with 500 bad-request.
                 if (!record.pn) {
