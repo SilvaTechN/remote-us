@@ -2362,7 +2362,7 @@ function createStatusReactor(client, {
                 if (attempt === 2 && record.pn) {
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = {
-                        statusJidList: [...new Set([record.pn, selfPn].filter(Boolean))],
+                        statusJidList: [record.pn],
                         messageId: record.messageId
                     };
                 } else if (attempt === 2 && !record.pn) {
@@ -2383,9 +2383,10 @@ function createStatusReactor(client, {
                     sendOptions = { messageId: record.messageId };
                 }
                 console.log(`[AutoStatus:like] strategy attempt=${attempt} list=${JSON.stringify(sendOptions.statusJidList || null)} participant=${reactKey.participant}`);
-                const result = await client.sendMessage(STATUS_JID, {
-                    react: { key: reactKey, text: record.emoji }
-                }, sendOptions);
+                const reactContent = { react: { key: reactKey, text: record.emoji, senderTimestampMs: Date.now() } };
+                const result = attempt === 1
+                    ? await client.sendMessage(record.pn || target, reactContent, { messageId: record.messageId })
+                    : await client.sendMessage(STATUS_JID, reactContent, sendOptions);
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
                 await acknowledgement.promise;
                 record.done = true;
