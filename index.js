@@ -242,6 +242,10 @@ const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 // sending to it directly now returns bad-request. Always use the plain
 // phone-number JID for messages to self.
 function getSelfJid() {
+    // Prefer own LID: sending to a PN with no established session fails
+    // assertSessions with bad-request (welcome/startup message).
+    const lid = client?.user?.lid;
+    if (typeof lid === 'string' && lid.endsWith('@lid')) return lid.split(':')[0] + '@lid';
     const candidates = [client?.user?.phoneNumber, client?.user?.id];
     for (const candidate of candidates) {
         if (typeof candidate === 'string' && candidate.endsWith('@s.whatsapp.net')) {
