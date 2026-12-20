@@ -2120,6 +2120,7 @@ function createStatusAction(client, {
                 jobs.push(pending.get(entry.id));
                 continue;
             }
+            console.log(`[AutoStatus:${stage}] received id=${entry.key.id} author=${entry.author}`);
             const job = tail.catch(() => {}).then(async () => {
                 if (stopped || entry.expires <= now()) return;
                 if (lastAction !== null) {
@@ -2368,6 +2369,7 @@ function createStatusReactor(client, {
             }
 
 
+            console.log(`[AutoStatus:like] received id=${key.id} author=${author}`);
             const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
                 .map(accountJid).find(jid => jid?.endsWith('@lid'));
             const recipient = lid || phoneJid(msg.key.participantPn) ||
@@ -2420,8 +2422,25 @@ function attachStatusStanzaListener(client, handlers = []) {
 }
 
 
-function attachStatusHandlers(client, { getSettings } = {}) {
-    if (typeof getSettings !== 'function') throw new Error('attachStatusHandlers needs getSettings');
+function attachStatusHandlers(client, { getSettings: rawGetSettings } = {}) {
+    if (typeof rawGetSettings !== 'function') throw new Error('attachStatusHandlers needs getSettings');
+    const getSettings = async () => {
+        try {
+            return await Promise.race([
+                rawGetSettings(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('settings timeout')), 8000))
+            ]);
+        } catch (error) {
+            console.error('[AutoStatus:settings]', describeStatusError(error));
+            return {
+                autoviewStatus: 'true',
+                autoLikeStatus: 'true',
+                autoReplyStatus: 'false',
+                statusReplyText: '',
+                statusLikeEmojis: '💚,💛'
+            };
+        }
+    };
     const onError = (error, stage) =>
         console.error(`[AutoStatus:${stage}]`, describeStatusError(error));
 
@@ -4007,16 +4026,7 @@ const chalk = require('chalk');
     ╰═════════════⊷
 `;
 
-                await client.sendMessage(
-                    getSelfJid(),
-                    {
-                        text: connectionMsg
-                    },
-                    {
-                        disappearingMessagesInChat: true,
-                        ephemeralExpiration: 300,
-                    }
-                );
+                await client.sendMessage(getSelfJid(), { text: connectionMsg });
                 KeithLogger.info("Startup message sent successfully");
             } catch (err) {
                 KeithLogger.error("Post-connection setup error:", err);
