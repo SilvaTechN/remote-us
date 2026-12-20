@@ -3244,6 +3244,7 @@ function isStatusBroadcastMessage(message) {
 //========================================================================================================================
 client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     const ms = messages[0];
+    console.log(`[Incoming] type=${upsertType} from=${ms?.key?.remoteJid} participant=${ms?.key?.participant || ''} fromMe=${ms?.key?.fromMe} text=${JSON.stringify(ms?.message?.conversation || ms?.message?.extendedTextMessage?.text || '')}`);
     if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) return;
 
 
@@ -4081,7 +4082,8 @@ const chalk = require('chalk');
                 await client.sendMessage(getSelfJid(), { text: connectionMsg });
                 KeithLogger.info("Startup message sent successfully");
             } catch (err) {
-                KeithLogger.error("Post-connection setup error:", err?.stack || err);
+                console.error("[PostConnection]", err?.stack || err?.message || err);
+                KeithLogger.error("Post-connection setup error:", err?.message || err);
             }
         }, 5000);
     }
@@ -4387,6 +4389,7 @@ async function reconnectWithRetry() {
 }
 
 process.on('unhandledRejection', (reason) => {
+    console.error('[UnhandledRejection]', reason?.stack || reason?.message || reason);
     KeithLogger.error('Unhandled promise rejection:', reason);
 });
 
