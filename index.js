@@ -2342,7 +2342,7 @@ function createStatusReactor(client, {
                 const selfPn = accountJid(client.user?.phoneNumber) ||
                     (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null) ||
                     (devDigits ? `${devDigits}@s.whatsapp.net` : null);
-                if (!record.pn) record.pn = selfPn; // dev-number fallback: PN-only reaction list
+                if (!record.pn && (author === self || target === self)) record.pn = selfPn;
                 const emojis = String(settings.statusLikeEmojis || '👍')
                     .split(',').map(emoji => emoji.trim()).filter(Boolean);
                 if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
