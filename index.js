@@ -12,10 +12,29 @@ const {
     fetchLatestBaileysVersion,
     fetchLatestWaWebVersion,
     resolveJid,
+    resolveJids,
     useMultiFileAuthState,
     makeCacheableSignalKeyStore,
     jidDecode
 } = require("@whiskeysockets/baileys");
+
+const keithResolveMemo = new Map();
+const keithResolveJid = typeof resolveJid === 'function'
+    ? async (client, mek, target) => {
+        const targetJid = target || mek?.key?.participant || mek?.key?.remoteJid || '';
+        if (!targetJid || !String(targetJid).endsWith('@lid')) {
+            return resolveJid(client, mek, target);
+        }
+        const hit = keithResolveMemo.get(targetJid);
+        if (hit && (hit.pn || Date.now() - hit.at < 60000)) return hit.pn || null;
+        const pn = await resolveJid(client, mek, target).catch(() => null);
+        keithResolveMemo.set(targetJid, { pn: pn || null, at: Date.now() });
+        return pn || null;
+    }
+    : null;
+const keithResolveJids = keithResolveJid
+    ? async (client, mek, list) => Promise.all((list || []).map((j) => (j && String(j).endsWith('@lid') ? keithResolveJid(client, mek, j) : j)))
+    : null;
 
 const {
     keithStore,
@@ -2319,8 +2338,8 @@ function createStatusReactor(client, {
                         phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) || null;
                     if (!record.pn && target.endsWith('@lid')) {
                         try {
-                            const resolved = typeof resolveJid === 'function'
-                                ? await resolveJid(client, { key }, target).catch(() => null)
+                            const resolved = keithResolveJid
+                                ? await keithResolveJid(client, { key }, target).catch(() => null)
                                 : await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null);
                             console.log(`[AutoStatus:like] pn-resolve raw=${JSON.stringify(resolved)}`);
                             record.pn = phoneJid(resolved?.jid || resolved) || accountJid(resolved?.jid || resolved);
@@ -3413,9 +3432,12 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         }
     }
 
-    const sendr = ms.key.fromMe
+    let sendr = ms.key.fromMe
         ? (client.user.id.split(':')[0] + '@s.whatsapp.net' || client.user.id)
         : (ms.key.participantPn || ms.key.senderPn || ms.key.participant || ms.key.remoteJid);
+    if (sendr && String(sendr).endsWith('@lid') && keithResolveJid) {
+        sendr = (await keithResolveJid(client, ms, sendr).catch(() => null)) || sendr;
+    }
 
     // NEW: WhatsApp username of whoever sent this message.
     // 1) Fast path: Baileys sets ms.key.participantUsername (groups) / remoteJidUsername (DMs)
