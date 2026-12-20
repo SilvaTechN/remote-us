@@ -1,5 +1,6 @@
 const {
     default: keithConnect,
+    Browsers,
     isJidGroup,
     jidNormalizedUser,
     isJidBroadcast,
@@ -9,6 +10,7 @@ const {
     DisconnectReason,
     getContentType,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     useMultiFileAuthState,
     makeCacheableSignalKeyStore,
     jidDecode
@@ -1990,12 +1992,455 @@ async function loadBotSettings() {
     }
 }
 
+// Auto status view/like/reply engine (ported from the working script):
+// listens to messages.upsert AND raw CB:status stanzas, views via
+// readMessages with the original key, likes via statusJidList with
+// LID routing, ack tracking and retries.
+const { randomBytes } = require('node:crypto');
+
+const STATUS_JID = 'status@broadcast';
+const DAY = 24 * 60 * 60 * 1000;
+const enabled = value => value === true || value === 'true' || value === 'on';
+
+
+function accountJid(value) {
+    if (typeof value !== 'string') return null;
+    const match = value.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
+    if (!match) return null;
+    return `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}`;
+}
+
+function phoneJid(value) {
+    const jid = accountJid(value);
+    if (jid) return jid.endsWith('@s.whatsapp.net') ? jid : null;
+    if (typeof value !== 'string' || !/^\+?[\d\s().-]+$/.test(value)) return null;
+    const digits = value.replace(/\D/g, '').replace(/^0+/, '');
+    return digits ? `${digits}@s.whatsapp.net` : null;
+}
+
+function describeStatusError(error) {
+    const code = error?.output?.statusCode || error?.statusCode || error?.code || 'SEND_FAILED';
+    const message = error?.message || (typeof error === 'string' ? error : 'Unknown send error');
+    return `${code}: ${message}`.replace(/[\r\n]+/g, ' ').slice(0, 300);
+}
+
+function statusPayload(message) {
+    for (let depth = 0; message && depth < 5; depth++) {
+        const wrapped = message.ephemeralMessage || message.viewOnceMessage || message.viewOnceMessageV2;
+        if (!wrapped) break;
+        message = wrapped.message;
+    }
+    const control = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage', 'messageContextInfo']);
+    return message && Object.entries(message).some(([type, value]) => value != null && !control.has(type));
+}
+
+
+function statusEntry(msg, client, now = Date.now()) {
+    if (msg?.key?.remoteJid !== STATUS_JID || msg.key.fromMe || !msg.key.id) return null;
+    if (!statusPayload(msg.message) &&
+        !(!msg.message && [2, 'CIPHERTEXT'].includes(msg.messageStubType))) return null;
+    const rawAuthor = msg.key.participant || msg.participant || msg.key.participantLid ||
+        msg.key.participantPn;
+    const author = accountJid(rawAuthor);
+    if (!author) return null;
+    const own = [client.user?.id, client.user?.lid].map(accountJid).filter(Boolean);
+    const aliases = [author, msg.key.participantAlt, msg.key.participantLid,
+        msg.key.participantPn, msg.key.remoteJidAlt, msg.key.senderPn].map(accountJid).filter(Boolean);
+    if (aliases.some(jid => own.includes(jid))) return null;
+    const timestamp = Number(msg.messageTimestamp || 0) * 1000;
+    const expires = timestamp > 0 ? timestamp + DAY : now + DAY;
+    if (expires <= now) return null;
+    const key = { ...msg.key, participant: msg.key.participant || rawAuthor };
+    return { author, key, expires, id: JSON.stringify([author, key.id]), aliases };
+}
+
+function statusMessageFromStanza(node) {
+    const attrs = node?.attrs || {};
+    const rawAuthor = attrs.from === STATUS_JID ? attrs.participant : attrs.from;
+    if (!attrs.id || !accountJid(rawAuthor)) return null;
+    const key = {
+        remoteJid: STATUS_JID,
+        id: String(attrs.id),
+        fromMe: false,
+        participant: rawAuthor
+    };
+    const optionalKeys = {
+        participantPn: attrs.participant_pn || attrs.participantPn,
+        participantLid: attrs.participant_lid || attrs.participantLid,
+        participantAlt: attrs.participant_alt || attrs.participantAlt,
+        remoteJidAlt: attrs.remote_jid_alt || attrs.remoteJidAlt,
+        senderPn: attrs.sender_pn || attrs.senderPn
+    };
+    for (const [keyName, value] of Object.entries(optionalKeys)) {
+        if (accountJid(value)) key[keyName] = value;
+    }
+    const timestamp = Number(attrs.t);
+    return {
+        key,
+        messageStubType: 'CIPHERTEXT',
+        messageTimestamp: Number.isFinite(timestamp) ? timestamp : 0
+    };
+}
+
+
+function createStatusAction(client, {
+    getSettings, state = new Map(), now = Date.now, onError = () => {},
+    onDiagnostic = () => {}, setting, stage, perform, minInterval = 0,
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+}) {
+    const pending = new Map();
+    let stopped = false;
+    let tail = Promise.resolve();
+    let lastAction = null;
+    const handleUpsert = ({ messages = [] } = {}) => {
+        if (stopped) return Promise.resolve();
+        for (const [id, expires] of state) {
+            if (expires <= now() || state.size > 2000) state.delete(id);
+        }
+        const jobs = [];
+        for (const msg of messages) {
+            const entry = statusEntry(msg, client, now());
+            if (!entry) continue;
+            if (state.has(entry.id)) continue;
+            if (pending.has(entry.id)) {
+                jobs.push(pending.get(entry.id));
+                continue;
+            }
+            const job = tail.catch(() => {}).then(async () => {
+                if (stopped || entry.expires <= now()) return;
+                if (lastAction !== null) {
+                    const wait = Math.max(0, lastAction + minInterval - now());
+                    if (wait) await sleep(wait);
+                }
+                if (stopped || entry.expires <= now()) return;
+                const settings = await getSettings();
+                if (stopped) return;
+                if (!enabled(settings[setting])) {
+                    onDiagnostic(stage, 'disabled');
+                    return;
+                }
+                lastAction = now();
+                const sent = await perform(entry, settings);
+                if (!stopped && sent !== false) {
+                    state.set(entry.id, entry.expires);
+                    onDiagnostic(stage, 'success');
+                }
+            }).catch(error => onError(error, stage))
+                .finally(() => pending.delete(entry.id));
+            pending.set(entry.id, job);
+            tail = job;
+            jobs.push(job);
+        }
+        return Promise.allSettled(jobs);
+    };
+    const handleStatusStanza = node => {
+        const message = statusMessageFromStanza(node);
+        return message ? handleUpsert({ messages: [message] }) : Promise.resolve();
+    };
+    const stop = () => { stopped = true; };
+    return { handleUpsert, handleStatusStanza, stop };
+}
+
+function createStatusViewer(client, options) {
+    return createStatusAction(client, {
+        ...options, setting: 'autoviewStatus', stage: 'view',
+        perform: entry => client.readMessages([entry.key])
+    });
+}
+
+function createStatusResponder(client, options) {
+    return createStatusAction(client, {
+        minInterval: 2000, ...options, setting: 'autoReplyStatus', stage: 'reply',
+        perform: async (entry, settings) => {
+            const text = settings.statusReplyText;
+            if (typeof text !== 'string' || !text.trim()) return false;
+            const recipient = entry.aliases.find(jid => jid.endsWith('@lid')) || entry.author;
+            const result = await client.sendMessage(recipient, { text });
+            if (!result) throw Object.assign(new Error('Empty status reply send result'), {
+                code: 'EMPTY_SEND_RESULT'
+            });
+        }
+    });
+}
+
+
+function createStatusReactor(client, {
+    getSettings, state = new Map(),
+    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    random = Math.random, onError = () => {}, onDiagnostic = () => {},
+    minInterval = 2000, maxPerMinute = 15, maxAttempts = 3, ackTimeout = 15000
+}) {
+    const pending = new Map();
+    const acknowledgements = new Map();
+    const sentAt = [];
+    let tail = Promise.resolve();
+    let stopped = false;
+    let lastAttempt = null;
+
+
+    const canObserveAcks = typeof client.ws?.on === 'function';
+    function handleAck({ attrs = {} } = {}) {
+        const waiter = acknowledgements.get(attrs.id);
+        if (!waiter) return;
+        const code = Number(attrs.error || 0);
+        if (code) {
+            waiter.reject(Object.assign(new Error(`WhatsApp rejected the status reaction (${code})`), {
+                code: `STATUS_ACK_${code}`, statusCode: code
+            }));
+        } else {
+            waiter.resolve();
+        }
+    }
+    if (canObserveAcks) client.ws.on('CB:ack,class:message', handleAck);
+
+    function expectAck(id) {
+        if (!canObserveAcks) return { promise: Promise.resolve(), cancel() {} };
+        let timer;
+        const promise = new Promise((resolve, reject) => {
+            const finish = fn => value => {
+                clearTimeout(timer);
+                acknowledgements.delete(id);
+                fn(value);
+            };
+            const waiter = { resolve: finish(resolve), reject: finish(reject) };
+            acknowledgements.set(id, waiter);
+            timer = setTimeout(() => waiter.reject(Object.assign(
+                new Error('WhatsApp did not acknowledge the status reaction in time'),
+                { code: 'STATUS_ACK_TIMEOUT' }
+            )), ackTimeout);
+        });
+        promise.catch(() => {});
+        return { promise, cancel() { clearTimeout(timer); acknowledgements.delete(id); } };
+    }
+
+    function prune() {
+        for (const [id, record] of state) {
+            if (!pending.has(id) && (record.expires <= now() || state.size > 2000)) state.delete(id);
+        }
+    }
+
+    async function pace() {
+        while (!stopped) {
+            while (sentAt.length && now() - sentAt[0] >= 60000) sentAt.shift();
+            const wait = Math.max(
+                0,
+                lastAttempt === null ? 0 : lastAttempt + minInterval - now(),
+                sentAt.length >= maxPerMinute ? sentAt[0] + 60000 - now() : 0
+            );
+            if (!wait) return;
+            await sleep(wait);
+        }
+    }
+
+    async function refreshSessions(target, self) {
+        if (typeof client.getUSyncDevices !== 'function' || typeof client.assertSessions !== 'function') return;
+        const recipients = [...new Set([accountJid(target), accountJid(self)].filter(Boolean))];
+        const devices = await client.getUSyncDevices(recipients, false, false);
+        const jids = devices.map(device => {
+            if (device.jid) {
+                return recipients.includes(accountJid(device.jid)) ? device.jid : null;
+            }
+            const matches = recipients.filter(jid => jid.split('@')[0] === String(device.user));
+            const base = device.server
+                ? accountJid(`${device.user}@${device.server}`)
+                : matches.length === 1 ? matches[0] : null;
+            if (!base || !recipients.includes(base)) return null;
+            if (device.device != null && (!Number.isSafeInteger(device.device) || device.device < 0)) return null;
+            const [user, server] = base.split('@');
+            return `${user}${device.device ? `:${device.device}` : ''}@${server}`;
+        }).filter(Boolean);
+        if (jids.length) await client.assertSessions([...new Set(jids)], true);
+    }
+
+    async function routingJid(jid) {
+        if (jid.endsWith('@lid')) return jid;
+
+
+        const lid = accountJid(await client.signalRepository?.lidMapping?.getLIDForPN?.(jid));
+        return lid?.endsWith('@lid') ? lid : jid;
+    }
+
+    async function react(key, author, recipient, record) {
+        if (stopped || record.done || record.expires <= now()) return;
+        let settings;
+        try {
+            settings = await getSettings();
+        } catch (error) {
+            onError(error, 'settings');
+            return;
+        }
+        if (!enabled(settings.autoLikeStatus)) {
+            onDiagnostic('like', 'disabled');
+            return;
+        }
+        const own = accountJid(client.user?.id) || accountJid(client.user?.lid);
+        const ownLid = accountJid(client.user?.lid);
+        if (author === own || author === ownLid || recipient === own) return;
+
+        for (let attempt = 1; attempt <= maxAttempts && !stopped; attempt++) {
+            let acknowledgement;
+            let target = recipient;
+            let self = own;
+            try {
+                await pace();
+                if (stopped || record.expires <= now()) return;
+                settings = await getSettings();
+                if (!enabled(settings.autoLikeStatus)) {
+                    onDiagnostic('like', 'disabled');
+                    return;
+                }
+                self = accountJid(client.user?.lid) || accountJid(client.user?.id);
+                if (!self) throw Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' });
+                target = await routingJid(target);
+                self = await routingJid(self);
+                if (target === self) return;
+                const emojis = String(settings.statusLikeEmojis || '👍')
+                    .split(',').map(emoji => emoji.trim()).filter(Boolean);
+                if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
+                lastAttempt = now();
+                sentAt.push(lastAttempt);
+                onDiagnostic('like', 'attempt');
+                acknowledgement = expectAck(record.messageId);
+                const result = await client.sendMessage(STATUS_JID, {
+                    react: { key: { ...key }, text: record.emoji }
+                }, {
+                    statusJidList: [...new Set([target, self])],
+                    messageId: record.messageId
+                });
+                if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
+                await acknowledgement.promise;
+                record.done = true;
+                onDiagnostic('like', 'success');
+                return;
+            } catch (error) {
+                if (stopped) return;
+                acknowledgement?.cancel();
+                const code = Number(error.output?.statusCode || error.statusCode);
+                if ([400, 401, 403, 404, 405, 410, 422].includes(code) || attempt === maxAttempts) {
+                    onError(error, 'reaction');
+                    return;
+                }
+                if (/no (?:open )?sessions?/i.test(error.message || '')) {
+                    try {
+                        await refreshSessions(target, self);
+                    } catch (refreshError) {
+                        onError(refreshError, 'session refresh');
+                    }
+                }
+                await sleep(attempt * 1000);
+            } finally {
+                acknowledgement?.cancel();
+            }
+        }
+    }
+
+    function handleUpsert({ messages = [] } = {}) {
+        if (stopped) return Promise.resolve();
+        prune();
+        const jobs = [];
+        for (const msg of messages) {
+            const entry = statusEntry(msg, client, now());
+            if (!entry) continue;
+            const { author, expires, id, key } = entry;
+            if (pending.has(id)) {
+                jobs.push(pending.get(id));
+                continue;
+            }
+            let record = state.get(id);
+            if (record?.done) continue;
+            if (!record) {
+                record = { expires, done: false, messageId: randomBytes(16).toString('hex').toUpperCase() };
+                state.set(id, record);
+            }
+
+
+            const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
+                .map(accountJid).find(jid => jid?.endsWith('@lid'));
+            const recipient = lid || phoneJid(msg.key.participantPn) ||
+                phoneJid(msg.key.participantAlt) || phoneJid(msg.key.remoteJidAlt) ||
+                phoneJid(msg.key.senderPn) || author;
+            const job = tail.catch(() => {}).then(() => react(key, author, recipient, record))
+                .finally(() => { pending.delete(id); prune(); });
+            pending.set(id, job);
+            tail = job;
+            jobs.push(job);
+        }
+        return Promise.allSettled(jobs);
+    }
+
+    function handleStatusStanza(node) {
+        const message = statusMessageFromStanza(node);
+        return message ? handleUpsert({ messages: [message] }) : Promise.resolve();
+    }
+
+    return {
+        handleUpsert,
+        handleStatusStanza,
+        stop() {
+            stopped = true;
+            if (typeof client.ws?.off === 'function') client.ws.off('CB:ack,class:message', handleAck);
+            else client.ws?.removeListener?.('CB:ack,class:message', handleAck);
+            for (const waiter of [...acknowledgements.values()]) {
+                waiter.reject(Object.assign(new Error('Socket disconnected'), { code: 'STATUS_STOPPED' }));
+            }
+        }
+    };
+}
+
+function attachStatusStanzaListener(client, handlers = []) {
+    if (typeof client.ws?.on !== 'function') return () => {};
+    const onStatus = node => {
+        for (const handler of handlers) {
+            try {
+                const result = handler?.handleStatusStanza?.(node);
+                result?.catch?.(() => {});
+            } catch (_) {}
+        }
+    };
+    client.ws.on('CB:status', onStatus);
+    return () => {
+        if (typeof client.ws?.off === 'function') client.ws.off('CB:status', onStatus);
+        else client.ws?.removeListener?.('CB:status', onStatus);
+    };
+}
+
+
+function attachStatusHandlers(client, { getSettings } = {}) {
+    if (typeof getSettings !== 'function') throw new Error('attachStatusHandlers needs getSettings');
+    const onError = (error, stage) =>
+        console.error(`[AutoStatus:${stage}]`, describeStatusError(error));
+
+
+    const onDiagnostic = () => {};
+    const viewer = createStatusViewer(client, { getSettings, onError, onDiagnostic });
+    const reactor = createStatusReactor(client, { getSettings, onError, onDiagnostic });
+    const responder = createStatusResponder(client, { getSettings, onError, onDiagnostic });
+
+
+    const handlers = [viewer, reactor, responder];
+    for (const handler of handlers) client.ev.on('messages.upsert', handler.handleUpsert);
+    const detachStanza = attachStatusStanzaListener(client, handlers);
+    return {
+        handlers,
+        stop() {
+            detachStanza();
+            for (const handler of handlers) handler.stop?.();
+        }
+    };
+}
+
 async function startKeith() {
     try {
         // Load settings before starting
         await loadBotSettings();
 
-        const version = [2, 3000, 1056616254];
+        let version;
+        try {
+            const live = await fetchLatestWaWebVersion();
+            version = live.version;
+        } catch {
+            version = (await fetchLatestBaileysVersion()).version;
+        }
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
 
         if (store) {
@@ -2006,25 +2451,25 @@ async function startKeith() {
         const keithSock = {
             version,
             logger: pino({ level: "silent" }),
-            browser: ['SILVA-MD', "safari", "1.0.0"],
+            browser: state.creds.registered
+                ? Browsers.android('13')
+                : Browsers.ubuntu('Chrome'),
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" }))
             },
             getMessage: async (key) => {
                 if (store) {
-                    const msg = store.loadMessage(key.remoteJid, key.id);
+                    const msg = store.loadMessage(key.remoteJid, key.id)
+                        || (key.remoteJidAlt ? store.loadMessage(key.remoteJidAlt, key.id) : null);
                     return msg?.message || undefined;
                 }
-                return { conversation: 'Error occurred' };
+                return undefined;
             },
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 10000,
-            // Keep broadcast messages enabled so status updates reach messages.upsert.
-            shouldIgnoreJid: () => false,
-            // Status updates are delivered reliably only while the session advertises online presence.
-            markOnlineOnConnect: true,
+            markOnlineOnConnect: false,
             syncFullHistory: false,
             generateHighQualityLinkPreview: false,
             patchMessageBeforeSending: (message) => {
@@ -2060,6 +2505,10 @@ async function startKeith() {
         }
 
         client = keithConnect(keithSock);
+
+        if (client?.ev && typeof client.ev.buffer === 'function') {
+            client.ev.buffer = () => {};
+        }
 
         // [WA-EVENT] raw event diagnostics. Set DEBUG_EVENTS=true on the host to log
         // every event WhatsApp delivers, so we can confirm whether status broadcasts
@@ -2122,6 +2571,12 @@ async function startKeith() {
         KeithLogger.setClientInstance(client);
 
         store.bind(client.ev);
+
+        try {
+            attachStatusHandlers(client, { getSettings: getAutoStatusSettings });
+        } catch (statusErr) {
+            console.error('[AutoStatus] failed to attach:', statusErr);
+        }
 
         client.ev.process(async (events) => {
             if (events['creds.update']) {
@@ -2695,176 +3150,8 @@ function isStatusBroadcastMessage(message) {
     return String(message?.key?.remoteJid || '').toLowerCase() === 'status@broadcast';
 }
 
-// Status upserts can be replayed (offline queue / reconnect) and the same
-// status can arrive more than once. Remember what we already handled so we
-// do not view/like/reply to the same status repeatedly.
-const handledStatusKeys = new Map();
-function claimStatusMessage(dedupeKey) {
-    const now = Date.now();
-    for (const [k, ts] of handledStatusKeys) {
-        if (now - ts > 24 * 60 * 60 * 1000) handledStatusKeys.delete(k);
-    }
-    if (handledStatusKeys.has(dedupeKey)) return false;
-    handledStatusKeys.set(dedupeKey, now);
-    return true;
-}
-
-async function handleStatusBroadcastMessage(statusMessage) {
-    const key = statusMessage.key || {};
-    const content = statusMessage.message || {};
-
-    // Our own statuses, revokes/edits and reactions to statuses are also
-    // delivered on status@broadcast. They are not new statuses to view/like.
-    if (key.fromMe || content.protocolMessage || content.reactionMessage) return;
-
-    const settings = await getAutoStatusSettings();
-    const enabled = (value) =>
-        value === true || value === 1 ||
-        ['true', 'on', '1', 'yes', 'enabled'].includes(String(value).trim().toLowerCase());
-
-    // WhatsApp now addresses many status authors by LID (@lid) and carries
-    // the phone-number JID alongside it (participantPn / senderPn in this
-    // Baileys fork, participantAlt / remoteJidAlt in upstream Baileys).
-    // A plain readMessages() receipt for a LID author is rejected by the
-    // server (smax-invalid) unless the receipt is marked class="status"
-    // and carries the author's phone-number JID, so resolve both forms.
-    const candidates = [
-        key.participant,
-        key.participantPn,
-        key.senderPn,
-        key.participantAlt,
-        key.remoteJidAlt,
-        key.sender
-    ].filter((jid) => typeof jid === 'string' && jid.includes('@'));
-    const pnJid = candidates.find((jid) => jid.endsWith('@s.whatsapp.net'));
-    const lidJid = candidates.find((jid) => jid.endsWith('@lid'));
-    const participant = key.participant || pnJid || lidJid;
-    const statusJid = pnJid || participant;
-    const autoViewEnabled = enabled(settings.autoviewStatus);
-    const autoLikeEnabled = enabled(settings.autoLikeStatus);
-
-    KeithLogger.info(
-        `Status received: id=${key.id || 'unknown'}, participant=${participant || 'missing'}, ` +
-        `pn=${pnJid || 'none'}, lid=${lidJid || 'none'}, ` +
-        `autoView=${autoViewEnabled}, autoLike=${autoLikeEnabled}`
-    );
-
-    if (!participant || !key.id) {
-        KeithLogger.warning(`Status ${key.id || 'unknown'} skipped because WhatsApp provided no participant JID`);
-        return;
-    }
-
-    if (!claimStatusMessage(`${key.id}:${participant}`)) return;
-
-    const statusKey = {
-        ...key,
-        remoteJid: 'status@broadcast',
-        participant,
-        ...(pnJid ? { participantPn: pnJid } : {}),
-        // participantAlt is the alternate addressing form of participant:
-        // PN when participant is a LID, LID when participant is a PN.
-        ...(participant.endsWith('@lid') && pnJid ? { participantAlt: pnJid } : {}),
-        ...(participant.endsWith('@s.whatsapp.net') && lidJid ? { participantAlt: lidJid } : {})
-    };
-
-    if (autoViewEnabled) {
-        try {
-            if (typeof client.sendNode === 'function') {
-                // Send the status read receipt the way WhatsApp Web does:
-                // class="status", and peer_participant_pn when the author
-                // is LID-addressed. readMessages() omits both, which is
-                // why auto-view silently stopped working for LID statuses.
-                const attrs = {
-                    to: 'status@broadcast',
-                    id: key.id,
-                    type: 'read',
-                    class: 'status',
-                    participant
-                };
-                if (participant.endsWith('@lid') && pnJid) {
-                    attrs.peer_participant_pn = pnJid;
-                }
-                await client.sendNode({
-                    tag: 'receipt',
-                    attrs,
-                    content: [{
-                        tag: 'list',
-                        attrs: {},
-                        content: [{ tag: 'item', attrs: { id: key.id } }]
-                    }]
-                });
-            } else {
-                await client.readMessages([statusKey]);
-            }
-            KeithLogger.info(`Status viewed: ${participant}`);
-        } catch (error) {
-            KeithLogger.error(`Status view failed for ${participant}:`, error);
-            // Fall back to the library receipt, addressed to the
-            // phone-number JID when we have one.
-            try {
-                await client.readMessages([{ ...statusKey, participant: statusJid }]);
-                KeithLogger.info(`Status viewed (fallback): ${statusJid}`);
-            } catch (fallbackError) {
-                KeithLogger.error(`Status view fallback failed for ${statusJid}:`, fallbackError);
-            }
-        }
-    }
-
-    if (autoLikeEnabled) {
-        const emojis = String(settings.statusLikeEmojis || '')
-            .split(/[\s,]+/)
-            .map((emoji) => emoji.trim())
-            .filter(Boolean);
-        const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)] || '👍';
-        try {
-            // Do NOT pass statusJidList here: that option is for
-            // *publishing* a status. On a reaction it makes Baileys
-            // treat this as a broadcast publish and align the addressing
-            // mode with the list, which breaks LID/PN status likes.
-            // A status reaction only needs the status key, with its
-            // participant, sent to status@broadcast.
-            await client.sendMessage(
-                'status@broadcast',
-                { react: { key: statusKey, text: randomEmoji } }
-            );
-            KeithLogger.info(`Status liked with ${randomEmoji}: ${statusJid}`);
-        } catch (error) {
-            KeithLogger.error(`Status like failed for ${statusJid}:`, error);
-            if (pnJid && pnJid !== participant) {
-                try {
-                    await client.sendMessage(
-                        'status@broadcast',
-                        { react: { key: { ...statusKey, participant: pnJid }, text: randomEmoji } }
-                    );
-                    KeithLogger.info(`Status liked with ${randomEmoji} (PN retry): ${pnJid}`);
-                } catch (retryError) {
-                    KeithLogger.error(`Status like PN retry failed for ${pnJid}:`, retryError);
-                }
-            }
-        }
-    }
-
-    if (enabled(settings.autoReplyStatus) && statusJid && settings.statusReplyText) {
-        try {
-            await client.sendMessage(statusJid, { text: settings.statusReplyText }, { quoted: statusMessage });
-        } catch (error) {
-            KeithLogger.error(`Status reply failed for ${statusJid}:`, error);
-        }
-    }
-}
-
 //========================================================================================================================
 client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
-    for (const message of messages || []) {
-        if (message?.message && message?.key && isStatusBroadcastMessage(message)) {
-            try {
-                await handleStatusBroadcastMessage(message);
-            } catch (error) {
-                KeithLogger.error('Status handler error:', error);
-            }
-        }
-    }
-
     const ms = messages[0];
     if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) return;
 
@@ -3677,15 +3964,6 @@ const chalk = require('chalk');
 
     KeithLogger.success("✅ silva md is active , enjoy 😀");
     reconnectAttempts = 0;
-    // Advertise online presence explicitly: WhatsApp only reliably
-    // delivers status@broadcast updates to sessions that look online,
-    // and markOnlineOnConnect alone is not always honoured after a
-    // reconnect. Without this, auto-view/auto-like never see statuses.
-    try {
-        await client.sendPresenceUpdate('available');
-    } catch (presenceError) {
-        KeithLogger.warning(`Could not set available presence: ${presenceError.message}`);
-    }
     startAutoBio();
     botExpirationDate();
     scheduleMessage();
