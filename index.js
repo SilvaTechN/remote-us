@@ -2695,54 +2695,156 @@ function isStatusBroadcastMessage(message) {
     return String(message?.key?.remoteJid || '').toLowerCase() === 'status@broadcast';
 }
 
+// Status upserts can be replayed (offline queue / reconnect) and the same
+// status can arrive more than once. Remember what we already handled so we
+// do not view/like/reply to the same status repeatedly.
+const handledStatusKeys = new Map();
+function claimStatusMessage(dedupeKey) {
+    const now = Date.now();
+    for (const [k, ts] of handledStatusKeys) {
+        if (now - ts > 24 * 60 * 60 * 1000) handledStatusKeys.delete(k);
+    }
+    if (handledStatusKeys.has(dedupeKey)) return false;
+    handledStatusKeys.set(dedupeKey, now);
+    return true;
+}
+
 async function handleStatusBroadcastMessage(statusMessage) {
-    const key = statusMessage.key;
+    const key = statusMessage.key || {};
+    const content = statusMessage.message || {};
+
+    // Our own statuses, revokes/edits and reactions to statuses are also
+    // delivered on status@broadcast. They are not new statuses to view/like.
+    if (key.fromMe || content.protocolMessage || content.reactionMessage) return;
+
     const settings = await getAutoStatusSettings();
-    const enabled = (value) => value === true || ['true', 'on'].includes(String(value).toLowerCase());
-    const participant = key.participant || key.participantPn || key.senderPn;
-    const statusJid = key.participantPn || key.senderPn || key.participant;
+    const enabled = (value) =>
+        value === true || value === 1 ||
+        ['true', 'on', '1', 'yes', 'enabled'].includes(String(value).trim().toLowerCase());
+
+    // WhatsApp now addresses many status authors by LID (@lid) and carries
+    // the phone-number JID alongside it (participantPn / senderPn in this
+    // Baileys fork, participantAlt / remoteJidAlt in upstream Baileys).
+    // A plain readMessages() receipt for a LID author is rejected by the
+    // server (smax-invalid) unless the receipt is marked class="status"
+    // and carries the author's phone-number JID, so resolve both forms.
+    const candidates = [
+        key.participant,
+        key.participantPn,
+        key.senderPn,
+        key.participantAlt,
+        key.remoteJidAlt,
+        key.sender
+    ].filter((jid) => typeof jid === 'string' && jid.includes('@'));
+    const pnJid = candidates.find((jid) => jid.endsWith('@s.whatsapp.net'));
+    const lidJid = candidates.find((jid) => jid.endsWith('@lid'));
+    const participant = key.participant || pnJid || lidJid;
+    const statusJid = pnJid || participant;
     const autoViewEnabled = enabled(settings.autoviewStatus);
     const autoLikeEnabled = enabled(settings.autoLikeStatus);
 
     KeithLogger.info(
         `Status received: id=${key.id || 'unknown'}, participant=${participant || 'missing'}, ` +
+        `pn=${pnJid || 'none'}, lid=${lidJid || 'none'}, ` +
         `autoView=${autoViewEnabled}, autoLike=${autoLikeEnabled}`
     );
 
-    if (!participant) {
+    if (!participant || !key.id) {
         KeithLogger.warning(`Status ${key.id || 'unknown'} skipped because WhatsApp provided no participant JID`);
         return;
     }
 
+    if (!claimStatusMessage(`${key.id}:${participant}`)) return;
+
+    const statusKey = {
+        ...key,
+        remoteJid: 'status@broadcast',
+        participant,
+        ...(pnJid ? { participantPn: pnJid } : {}),
+        // participantAlt is the alternate addressing form of participant:
+        // PN when participant is a LID, LID when participant is a PN.
+        ...(participant.endsWith('@lid') && pnJid ? { participantAlt: pnJid } : {}),
+        ...(participant.endsWith('@s.whatsapp.net') && lidJid ? { participantAlt: lidJid } : {})
+    };
+
     if (autoViewEnabled) {
         try {
-            await client.readMessages([{ ...key, remoteJid: 'status@broadcast', participant }]);
+            if (typeof client.sendNode === 'function') {
+                // Send the status read receipt the way WhatsApp Web does:
+                // class="status", and peer_participant_pn when the author
+                // is LID-addressed. readMessages() omits both, which is
+                // why auto-view silently stopped working for LID statuses.
+                const attrs = {
+                    to: 'status@broadcast',
+                    id: key.id,
+                    type: 'read',
+                    class: 'status',
+                    participant
+                };
+                if (participant.endsWith('@lid') && pnJid) {
+                    attrs.peer_participant_pn = pnJid;
+                }
+                await client.sendNode({
+                    tag: 'receipt',
+                    attrs,
+                    content: [{
+                        tag: 'list',
+                        attrs: {},
+                        content: [{ tag: 'item', attrs: { id: key.id } }]
+                    }]
+                });
+            } else {
+                await client.readMessages([statusKey]);
+            }
             KeithLogger.info(`Status viewed: ${participant}`);
         } catch (error) {
             KeithLogger.error(`Status view failed for ${participant}:`, error);
+            // Fall back to the library receipt, addressed to the
+            // phone-number JID when we have one.
+            try {
+                await client.readMessages([{ ...statusKey, participant: statusJid }]);
+                KeithLogger.info(`Status viewed (fallback): ${statusJid}`);
+            } catch (fallbackError) {
+                KeithLogger.error(`Status view fallback failed for ${statusJid}:`, fallbackError);
+            }
         }
     }
 
     if (autoLikeEnabled) {
+        const emojis = String(settings.statusLikeEmojis || '')
+            .split(/[\s,]+/)
+            .map((emoji) => emoji.trim())
+            .filter(Boolean);
+        const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)] || '👍';
         try {
-            const emojis = String(settings.statusLikeEmojis || '')
-                .split(',')
-                .map((emoji) => emoji.trim())
-                .filter(Boolean);
-            const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)] || '👍';
-            const reactionKey = { ...key, remoteJid: 'status@broadcast', participant };
+            // Do NOT pass statusJidList here: that option is for
+            // *publishing* a status. On a reaction it makes Baileys
+            // treat this as a broadcast publish and align the addressing
+            // mode with the list, which breaks LID/PN status likes.
+            // A status reaction only needs the status key, with its
+            // participant, sent to status@broadcast.
             await client.sendMessage(
                 'status@broadcast',
-                { react: { key: reactionKey, text: randomEmoji } },
-                { statusJidList: [statusJid] }
+                { react: { key: statusKey, text: randomEmoji } }
             );
             KeithLogger.info(`Status liked with ${randomEmoji}: ${statusJid}`);
         } catch (error) {
             KeithLogger.error(`Status like failed for ${statusJid}:`, error);
+            if (pnJid && pnJid !== participant) {
+                try {
+                    await client.sendMessage(
+                        'status@broadcast',
+                        { react: { key: { ...statusKey, participant: pnJid }, text: randomEmoji } }
+                    );
+                    KeithLogger.info(`Status liked with ${randomEmoji} (PN retry): ${pnJid}`);
+                } catch (retryError) {
+                    KeithLogger.error(`Status like PN retry failed for ${pnJid}:`, retryError);
+                }
+            }
         }
     }
 
-    if (enabled(settings.autoReplyStatus) && !key.fromMe) {
+    if (enabled(settings.autoReplyStatus) && statusJid && settings.statusReplyText) {
         try {
             await client.sendMessage(statusJid, { text: settings.statusReplyText }, { quoted: statusMessage });
         } catch (error) {
@@ -3575,6 +3677,15 @@ const chalk = require('chalk');
 
     KeithLogger.success("✅ silva md is active , enjoy 😀");
     reconnectAttempts = 0;
+    // Advertise online presence explicitly: WhatsApp only reliably
+    // delivers status@broadcast updates to sessions that look online,
+    // and markOnlineOnConnect alone is not always honoured after a
+    // reconnect. Without this, auto-view/auto-like never see statuses.
+    try {
+        await client.sendPresenceUpdate('available');
+    } catch (presenceError) {
+        KeithLogger.warning(`Could not set available presence: ${presenceError.message}`);
+    }
     startAutoBio();
     botExpirationDate();
     scheduleMessage();
