@@ -233,7 +233,7 @@ const scheduleMessage = () => {
         }
 
         try {
-            const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt');
+            const response = await axios.get('https://raw.githubusercontent.com/SilvaTechN/remote-us/refs/heads/main/RAW/Text.txt');
             const messageText = response.data;
 
             // Try to fetch a media attachment for this scheduled message.
@@ -266,7 +266,7 @@ const scheduleMessage = () => {
     async function fetchScheduledMediaUrl() {
         try {
             const res = await axios.get(
-                'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/media.json',
+                'https://raw.githubusercontent.com/SilvaTechN/remote-us/refs/heads/main/RAW/media.json',
                 { timeout: 15000 }
             );
             const data = typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
