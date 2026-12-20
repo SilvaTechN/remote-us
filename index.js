@@ -2184,7 +2184,7 @@ function createStatusReactor(client, {
     getSettings, state = new Map(),
     now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     random = Math.random, onError = () => {}, onDiagnostic = () => {},
-    minInterval = 2000, maxPerMinute = 15, maxAttempts = 4, ackTimeout = 15000
+    minInterval = 2000, maxPerMinute = 15, maxAttempts = 5, ackTimeout = 15000
 }) {
     const pending = new Map();
     const acknowledgements = new Map();
@@ -2348,18 +2348,29 @@ function createStatusReactor(client, {
                     messageId: record.messageId
                 };
                 if (attempt === 2 && record.pn) {
-                    // PN list first: no-list reactions ack but may not display.
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = {
                         statusJidList: [...new Set([record.pn, selfPn].filter(Boolean))],
                         messageId: record.messageId
                     };
-                } else if (attempt === 3 && record.pn) {
+                } else if (attempt === 2 && !record.pn) {
+                    // Mixed list: author LID + own PN (displayable reaction)
+                    sendOptions = {
+                        statusJidList: [...new Set([target, selfPn].filter(Boolean))],
+                        messageId: record.messageId
+                    };
+                } else if (attempt === 3) {
+                    sendOptions = {
+                        statusJidList: [target],
+                        messageId: record.messageId
+                    };
+                } else if (attempt === 4 && record.pn) {
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = { messageId: record.messageId };
-                } else if (attempt >= 4 || (attempt > 1 && !record.pn)) {
+                } else if (attempt >= 4) {
                     sendOptions = { messageId: record.messageId };
                 }
+                console.log(`[AutoStatus:like] strategy attempt=${attempt} list=${JSON.stringify(sendOptions.statusJidList || null)} participant=${reactKey.participant}`);
                 const result = await client.sendMessage(STATUS_JID, {
                     react: { key: reactKey, text: record.emoji }
                 }, sendOptions);
