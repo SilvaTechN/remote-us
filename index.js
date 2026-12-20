@@ -2352,8 +2352,11 @@ function createStatusReactor(client, {
                     }
                     console.log(`[AutoStatus:like] author=${author} target=${target} pn=${record.pn || 'none'} attempt=${attempt}`);
                 }
+                const devDigits = String(dev || '').replace(/\D/g, '');
                 const selfPn = accountJid(client.user?.phoneNumber) ||
-                    (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
+                    (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null) ||
+                    (devDigits ? `${devDigits}@s.whatsapp.net` : null);
+                if (!record.pn && (author === self || target === self)) record.pn = selfPn;
                 const emojis = String(settings.statusLikeEmojis || '👍')
                     .split(',').map(emoji => emoji.trim()).filter(Boolean);
                 if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
