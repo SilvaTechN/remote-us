@@ -2345,7 +2345,7 @@ function createStatusReactor(client, {
                 if (!record.pn && (author === self || target === self)) record.pn = selfPn;
                 const emojis = String(settings.statusLikeEmojis || '👍')
                     .split(',').map(emoji => emoji.trim()).filter(Boolean);
-                if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
+                if (!record.emoji) record.emoji = '❤️';
                 lastAttempt = now();
                 sentAt.push(lastAttempt);
                 onDiagnostic('like', 'attempt');
@@ -2395,6 +2395,7 @@ function createStatusReactor(client, {
                 if (stopped) return;
                 acknowledgement?.cancel();
                 const code = Number(error.output?.statusCode || error.statusCode);
+                console.log(`[AutoStatus:like] attempt=${attempt} error code=${code} msg=${error.message}`);
                 if ([400, 401, 403, 404, 405, 410, 422].includes(code) || attempt === maxAttempts) {
                     onError(error, 'reaction');
                     return;
