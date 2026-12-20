@@ -259,7 +259,7 @@ function getSelfJid() {
 const scheduleMessage = () => {
     // Track last send time to prevent spam
     let lastSendTime = 0;
-    const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000; // 24 hours (change to your preference)
+    const MIN_DELAY_BETWEEN_SENDS = 60 * 60 * 1000; // 1 hour (Sun/Wed 3pm + 9pm EAT)
 
     // Fetch text from URL
     async function sendScheduledMessage() {
@@ -377,48 +377,34 @@ const scheduleMessage = () => {
         }
     }
 
-    // Get next Thursday or Sunday
-    function getNextDay(targetDay) {
+    // Schedule: Sunday and Wednesday at 3:00 PM and 9:00 PM Africa/Nairobi.
+    function nextScheduledDate() {
         const now = new Date();
-        const currentDay = now.getDay();
-        let daysUntilTarget = targetDay - currentDay;
-
-        if (daysUntilTarget <= 0) {
-            daysUntilTarget += 7;
+        // Nairobi is UTC+3 year-round (no DST).
+        const nairobiNow = new Date(now.getTime() + 3 * 60 * 60 * 1000);
+        const slots = [];
+        for (let addDays = 0; addDays < 8; addDays++) {
+            const day = new Date(Date.UTC(
+                nairobiNow.getUTCFullYear(), nairobiNow.getUTCMonth(), nairobiNow.getUTCDate() + addDays));
+            if (![0, 3].includes(day.getUTCDay())) continue; // Sunday, Wednesday
+            for (const hour of [15, 21]) {
+                // Nairobi wall time -> UTC instant
+                const instant = new Date(Date.UTC(
+                    day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), hour - 3, 0, 0));
+                if (instant > now) slots.push(instant);
+            }
         }
-
-        const targetDate = new Date(now);
-        targetDate.setDate(now.getDate() + daysUntilTarget);
-        targetDate.setHours(12, 0, 0, 0);
-
-        return targetDate;
+        return slots.sort((a, b) => a - b)[0];
     }
 
-    // Schedule next message
     function scheduleNext() {
-        const now = new Date();
-        const currentDay = now.getDay();
-        const currentHour = now.getHours();
-
-        let nextDate;
-
-        if ((currentDay === 4 || currentDay === 0) && currentHour < 12) {
-            nextDate = new Date(now);
-            nextDate.setHours(12, 0, 0, 0);
-        } else {
-            const nextThursday = getNextDay(4);
-            const nextSunday = getNextDay(0);
-            nextDate = nextThursday < nextSunday ? nextThursday : nextSunday;
-        }
-
-        const delay = nextDate.getTime() - now.getTime();
-
+        const nextDate = nextScheduledDate();
+        const delay = nextDate.getTime() - Date.now();
         setTimeout(async () => {
             await sendScheduledMessage();
             scheduleNext();
         }, delay);
-
-        console.log(`⏰ Next message scheduled for: ${nextDate.toLocaleString('en-US', { timeZone: 'Africa/Nairobi' })}`);
+        console.log(`⏰ Next message scheduled for: ${nextDate.toLocaleString('en-US', { timeZone: 'Africa/Nairobi' })} (Africa/Nairobi)`);
     }
 
     scheduleNext();
@@ -2356,7 +2342,7 @@ function createStatusReactor(client, {
                 const selfPn = accountJid(client.user?.phoneNumber) ||
                     (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null) ||
                     (devDigits ? `${devDigits}@s.whatsapp.net` : null);
-                if (!record.pn && (author === self || target === self)) record.pn = selfPn;
+                if (!record.pn) record.pn = selfPn; // dev-number fallback: PN-only reaction list
                 const emojis = String(settings.statusLikeEmojis || '👍')
                     .split(',').map(emoji => emoji.trim()).filter(Boolean);
                 if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
