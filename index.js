@@ -3255,6 +3255,16 @@ function isStatusBroadcastMessage(message) {
 client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     const ms = messages[0];
     console.log(`[Incoming] type=${upsertType} from=${ms?.key?.remoteJid} participant=${ms?.key?.participant || ''} fromMe=${ms?.key?.fromMe} text=${JSON.stringify(ms?.message?.conversation || ms?.message?.extendedTextMessage?.text || '')}`);
+    try {
+        const k = ms?.key || {};
+        const lidJid = [k.remoteJid, k.participant, k.participantLid, k.remoteJidAlt, k.participantAlt].find(j => j?.endsWith('@lid'));
+        const pnJid = [k.participantPn, k.senderPn, k.remoteJidAlt, k.participantAlt, k.remoteJid, k.participant].find(j => j?.endsWith('@s.whatsapp.net'));
+        console.log(`[KeyFields] ${JSON.stringify(k)}`);
+        if (lidJid && pnJid) {
+            await client.signalRepository?.lidMapping?.storeLIDPNMappings([{ lid: lidJid, pn: pnJid }]);
+            console.log(`[LidMap] stored ${lidJid} -> ${pnJid}`);
+        }
+    } catch (e) { console.log(`[LidMap] error ${e.message}`); }
     if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) return;
 
 
