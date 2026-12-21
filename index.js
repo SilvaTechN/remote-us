@@ -3259,7 +3259,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         const lidJid = [k.remoteJid, k.participant, k.participantLid, k.remoteJidAlt, k.participantAlt].find(j => j?.endsWith('@lid'));
         const pnJid = [k.participantPn, k.senderPn, k.remoteJidAlt, k.participantAlt, k.remoteJid, k.participant].find(j => j?.endsWith('@s.whatsapp.net'));
         console.log(`[KeyFields] ${JSON.stringify(k)}`);
-        if (lidJid && pnJid) {
+        if (!k.fromMe && lidJid && pnJid) {
             await client.signalRepository?.lidMapping?.storeLIDPNMappings([{ lid: lidJid, pn: pnJid }]);
             console.log(`[LidMap] stored ${lidJid} -> ${pnJid}`);
         }
