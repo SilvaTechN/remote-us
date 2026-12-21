@@ -2384,7 +2384,7 @@ function createStatusReactor(client, {
                 }
                 console.log(`[AutoStatus:like] strategy attempt=${attempt} list=${JSON.stringify(sendOptions.statusJidList || null)} participant=${reactKey.participant}`);
                 const reactContent = { react: { key: reactKey, text: record.emoji, senderTimestampMs: Date.now() } };
-                const result = attempt === 1
+                const result = attempt >= 4
                     ? await client.sendMessage(record.pn || target, reactContent, { messageId: record.messageId })
                     : await client.sendMessage(STATUS_JID, reactContent, sendOptions);
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
