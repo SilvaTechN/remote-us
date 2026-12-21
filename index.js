@@ -4385,6 +4385,7 @@ process.on('SIGTERM', cleanup);
 
     } catch (error) {
         KeithLogger.error('Socket initialization error:', error);
+        console.error('[SocketInitStack]', error?.stack || error);
         setTimeout(() => reconnectWithRetry(), RECONNECT_DELAY);
     }
 }
