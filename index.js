@@ -2349,46 +2349,42 @@ function createStatusReactor(client, {
                 lastAttempt = now();
                 sentAt.push(lastAttempt);
                 onDiagnostic('like', 'attempt');
-                acknowledgement = expectAck(record.messageId);
+                acknowledgement = null;
                 // Attempt 1: working-script format (LID list).
                 // Attempt 2: PN participant, no statusJidList.
                 // Attempt 3: PN list + PN participant.
                 // Attempt 4: original key, no statusJidList.
                 let reactKey = { ...key };
                 let sendOptions = {
-                    statusJidList: [...new Set([target, self])],
-                    messageId: record.messageId
+                    statusJidList: [...new Set([target, self])]
                 };
                 if (attempt === 2 && record.pn) {
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = {
-                        statusJidList: [record.pn],
-                        messageId: record.messageId
+                        statusJidList: [record.pn]
                     };
                 } else if (attempt === 2 && !record.pn) {
                     // Mixed list: author LID + own PN (displayable reaction)
                     sendOptions = {
-                        statusJidList: [...new Set([target, selfPn].filter(Boolean))],
-                        messageId: record.messageId
+                        statusJidList: [...new Set([target, selfPn].filter(Boolean))]
                     };
                 } else if (attempt === 3) {
                     sendOptions = {
-                        statusJidList: [target],
-                        messageId: record.messageId
+                        statusJidList: [target]
                     };
                 } else if (attempt === 4 && record.pn) {
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
-                    sendOptions = { messageId: record.messageId };
+                    sendOptions = { };
                 } else if (attempt >= 4) {
-                    sendOptions = { messageId: record.messageId };
+                    sendOptions = { };
                 }
                 console.log(`[AutoStatus:like] strategy attempt=${attempt} list=${JSON.stringify(sendOptions.statusJidList || null)} participant=${reactKey.participant}`);
                 const reactContent = { react: { key: reactKey, text: record.emoji, senderTimestampMs: Date.now() } };
                 const result = attempt >= 4
-                    ? await client.sendMessage(record.pn || target, reactContent, { messageId: record.messageId })
+                    ? await client.sendMessage(record.pn || target, reactContent, { })
                     : await client.sendMessage(STATUS_JID, reactContent, sendOptions);
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
-                await acknowledgement.promise;
+                // no custom messageId: server ack via send result
                 record.done = true;
                 onDiagnostic('like', 'success');
                 return;
