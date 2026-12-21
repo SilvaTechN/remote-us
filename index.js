@@ -2358,7 +2358,10 @@ function createStatusReactor(client, {
                 let sendOptions = {
                     statusJidList: [...new Set([target, self])]
                 };
-                if (attempt === 2 && record.pn) {
+                if (attempt === 1 && record.pn) {
+                    reactKey = { ...key, participant: record.pn, participantPn: record.pn };
+                    sendOptions = { statusJidList: [record.pn, selfPn].filter(Boolean) };
+                } else if (attempt === 2 && record.pn) {
                     reactKey = { ...key, participant: record.pn, participantPn: record.pn };
                     sendOptions = {
                         statusJidList: [record.pn]
