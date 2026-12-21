@@ -4411,6 +4411,9 @@ async function reconnectWithRetry() {
 }
 
 process.on('unhandledRejection', (reason) => {
+    const msg = String(reason?.message || reason || '');
+    const stack = String(reason?.stack || '');
+    if (msg.includes('bad-request') && stack.includes('sendRetryRequest')) return; // known decrypt-retry noise
     console.error('[UnhandledRejection]', reason?.stack || reason?.message || reason);
     KeithLogger.error('Unhandled promise rejection:', reason);
 });
