@@ -2539,6 +2539,16 @@ async function startKeith() {
             version = (await fetchLatestBaileysVersion()).version;
         }
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+        // Business sessions can decode routingInfo as plain object -> Buffer.alloc(NaN) in noise handler
+        try {
+            const ri = state.creds?.routingInfo;
+            if (ri && !Buffer.isBuffer(ri)) {
+                if (ri.type === 'Buffer' && Array.isArray(ri.data)) state.creds.routingInfo = Buffer.from(ri.data);
+                else if (Array.isArray(ri)) state.creds.routingInfo = Buffer.from(ri);
+                else if (typeof ri === 'string') state.creds.routingInfo = Buffer.from(ri, 'base64');
+                else delete state.creds.routingInfo;
+            }
+        } catch (_) { try { delete state.creds.routingInfo; } catch (_) {} }
 
         if (store) {
             store.destroy();
