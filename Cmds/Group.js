@@ -2844,3 +2844,56 @@ async (from, client, conText) => {
     mentions: [`${userNumber}@s.whatsapp.net`]
   }, { quoted: mek });
 });
+
+
+// Voice chat: WhatsApp/Baileys cannot start a native group voice
+// chat or inject song audio into a call. Honest fallback: create a
+// real WhatsApp voice call link for the group to join, and if a song
+// is given, send it as an audio message in the group (not in-call).
+keith({
+  pattern: "voicechat",
+  aliases: ["groupcall", "playvc", "vc"],
+  category: "group",
+  description: "Start group voice chat link, optionally play a song: .voicechat <song>"
+},
+async (from, client, conText) => {
+  const { q, mek, reply, isGroup, isAdmin, isSuperUser, api, botname } = conText;
+  if (!isGroup) return reply("❌ Voice chat command is for groups only.");
+  if (!isAdmin && !isSuperUser) return reply("❌ Only group admins can start a voice chat.");
+  try {
+    let link = null;
+    if (typeof client.createCallLink === 'function') {
+      const token = await client.createCallLink('audio');
+      if (token) link = `https://call.whatsapp.com/voice/${token}`;
+    }
+    await client.sendMessage(from, {
+      text: link
+        ? `🎙️ *Group Voice Chat*\n\nTap to join the voice chat:\n${link}\n\n> *${botname || 'Silva MD'}*`
+        : "🎙️ *Group Voice Chat*\n\nWhatsApp did not give a call link. Tap the voice-chat icon at the top of this group to start it."
+    }, { quoted: mek });
+    if (q) {
+      let videoUrl, videoTitle = q;
+      if (/(youtube\.com|youtu\.be)/i.test(q)) {
+        videoUrl = q;
+      } else {
+        const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`);
+        const videos = searchResponse.data?.result;
+        if (!Array.isArray(videos) || videos.length === 0) return reply("❌ Song not found.");
+        videoUrl = videos[0].url;
+        videoTitle = videos[0].title;
+      }
+      const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`);
+      const downloadUrl = downloadResponse.data?.result;
+      if (!downloadUrl) return reply("❌ Could not download that song.");
+      await client.sendMessage(from, {
+        audio: { url: downloadUrl },
+        mimetype: "audio/mpeg",
+        fileName: `${videoTitle}.mp3`.replace(/[^\w\s.-]/gi, '')
+      }, { quoted: mek });
+      await reply("🎵 Song sent above. Note: WhatsApp does not allow bots to play audio inside a voice chat, so it plays as an audio message in the group.");
+    }
+  } catch (error) {
+    console.error("voicechat error:", error);
+    reply(`❌ Voice chat failed: ${error.message}`);
+  }
+});
