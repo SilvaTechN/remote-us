@@ -2867,9 +2867,13 @@ async (from, client, conText) => {
   if (nowMs - last < 60000) return reply("⏳ Voice chat cooldown, try again in a minute.");
   global.__voiceChatCooldowns.set(cdKey, nowMs);
   try {
+    await reply("🎙️ Starting voice chat, please wait...");
     let link = null;
     if (typeof client.createCallLink === 'function') {
-      const token = await client.createCallLink('audio');
+      const token = await Promise.race([
+        client.createCallLink('audio'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('createCallLink timed out')), 20000))
+      ]).catch((e) => { console.error('voicechat createCallLink:', e); return null; });
       if (token) link = `https://call.whatsapp.com/voice/${token}`;
     }
     await client.sendMessage(from, {
@@ -2882,13 +2886,13 @@ async (from, client, conText) => {
       if (/(youtube\.com|youtu\.be)/i.test(q)) {
         videoUrl = q;
       } else {
-        const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`);
+        const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`, { timeout: 30000 });
         const videos = searchResponse.data?.result;
         if (!Array.isArray(videos) || videos.length === 0) return reply("❌ Song not found.");
         videoUrl = videos[0].url;
         videoTitle = videos[0].title;
       }
-      const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`);
+      const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`, { timeout: 60000 });
       const downloadUrl = downloadResponse.data?.result;
       if (!downloadUrl) return reply("❌ Could not download that song.");
       await client.sendMessage(from, {
