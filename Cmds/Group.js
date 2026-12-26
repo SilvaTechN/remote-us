@@ -2857,9 +2857,15 @@ keith({
   description: "Start group voice chat link, optionally play a song: .voicechat <song>"
 },
 async (from, client, conText) => {
-  const { q, mek, reply, isGroup, isAdmin, isSuperUser, api, botname } = conText;
+  const { q, mek, reply, isGroup, api, botname, sender } = conText;
   if (!isGroup) return reply("❌ Voice chat command is for groups only.");
-  if (!isAdmin && !isSuperUser) return reply("❌ Only group admins can start a voice chat.");
+  // Any member can trigger, bot admin or member. Anti-spam cooldown.
+  const nowMs = Date.now();
+  global.__voiceChatCooldowns = global.__voiceChatCooldowns || new Map();
+  const cdKey = `${from}:${sender || mek?.key?.participant || ''}`;
+  const last = global.__voiceChatCooldowns.get(cdKey) || 0;
+  if (nowMs - last < 60000) return reply("⏳ Voice chat cooldown, try again in a minute.");
+  global.__voiceChatCooldowns.set(cdKey, nowMs);
   try {
     let link = null;
     if (typeof client.createCallLink === 'function') {
