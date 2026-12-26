@@ -4313,12 +4313,41 @@ client.ev.on('group-participants.update', async (keizzah) => {
                         .replace(/{time}/g, time)
                         .replace(/{desc}/g, metadata.desc || 'No description');
 
-                    await client.sendMessage(keizzah.id, {
-                        image: { url: dpuser },
-                        caption: message,
-                        mentions: [num],
-                        contextInfo: getContextInfo([num])
-                    });
+                    let sentWelcome;
+                    try {
+                        sentWelcome = await client.sendMessage(keizzah.id, {
+                            image: { url: dpuser },
+                            caption: message,
+                            mentions: [num],
+                            contextInfo: getContextInfo([num])
+                        });
+                    } catch (imgErr) {
+                        console.error('[Welcome] image send failed, sending text:', imgErr?.message || imgErr);
+                        sentWelcome = await client.sendMessage(keizzah.id, {
+                            text: message,
+                            mentions: [num],
+                            contextInfo: getContextInfo([num])
+                        });
+                    }
+
+                    // Auto-delete our own welcome message after 5 minutes.
+                    // Use the exact key WhatsApp returned for this message
+                    // (LID/PN-safe); deleting own messages needs no admin.
+                    const welcomeKey = sentWelcome?.key;
+                    if (welcomeKey?.id) {
+                        const WELCOME_DELETE_MS = 5 * 60 * 1000;
+                        const timer = setTimeout(async () => {
+                            try {
+                                await client.sendMessage(keizzah.id, { delete: welcomeKey });
+                                console.log(`[Welcome] auto-deleted welcome ${welcomeKey.id} in ${keizzah.id}`);
+                            } catch (delErr) {
+                                console.error(`[Welcome] auto-delete failed for ${welcomeKey.id} in ${keizzah.id}:`, delErr?.message || delErr);
+                            }
+                        }, WELCOME_DELETE_MS);
+                        if (timer.unref) timer.unref();
+                    } else {
+                        console.error('[Welcome] no message key returned, cannot schedule auto-delete');
+                    }
                 }
                 else if (keizzah.action === 'remove') {
                     const message = settings.goodbyeMessage
