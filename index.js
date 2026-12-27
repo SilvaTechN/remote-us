@@ -2622,6 +2622,14 @@ async function startKeith() {
 
         client = keithConnect(keithSock);
 
+        // Silva/keithbaileys: event buffering swallows messages.upsert on this
+        // session/library build (no incoming-message logs at all after the
+        // 31ebe18 benchmark alignment removed this). Benchmark script does not
+        // need it; this deployment does. Keep disabled.
+        if (client?.ev && typeof client.ev.buffer === 'function') {
+            client.ev.buffer = () => {};
+            console.log('[CommandHandler] ev.buffer disabled (Silva session)');
+        }
 
         // [WA-EVENT] raw event diagnostics. Set DEBUG_EVENTS=true on the host to log
         // every event WhatsApp delivers, so we can confirm whether status broadcasts
@@ -2713,7 +2721,7 @@ async function startKeith() {
             KeithLogger.error("Error reading plugins folder:", error);
         }
 
-        KeithLogger.success("Plugin Files Loaded");
+        KeithLogger.success(`Plugin Files Loaded: ${evt.commands?.length || 0} commands registered`);
 
    let lastCallTime = 0;
 const callDelay = 5000; // 5 seconds between messages to prevent spam
@@ -3271,8 +3279,10 @@ async function handleSilvaMessage(ms, upsertType) {
         const lidJid = [k.remoteJid, k.participant, k.participantLid, k.remoteJidAlt, k.participantAlt].find(j => j?.endsWith('@lid'));
         const pnJid = [k.participantPn, k.senderPn, k.remoteJidAlt, k.participantAlt, k.remoteJid, k.participant].find(j => j?.endsWith('@s.whatsapp.net'));
         if (!k.fromMe && lidJid && pnJid) {
-            await client.signalRepository?.lidMapping?.storeLIDPNMappings([{ lid: lidJid, pn: pnJid }]);
-            console.log(`[LidMap] stored ${lidJid} -> ${pnJid}`);
+            // Fire-and-forget: never block command dispatch on mapping storage.
+            Promise.resolve(client.signalRepository?.lidMapping?.storeLIDPNMappings([{ lid: lidJid, pn: pnJid }]))
+                .then(() => console.log(`[LidMap] stored ${lidJid} -> ${pnJid}`))
+                .catch(e => console.log(`[LidMap] error ${e.message}`));
         }
     } catch (e) { console.log(`[LidMap] error ${e.message}`); }
     if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) return;
@@ -3417,7 +3427,10 @@ async function handleSilvaMessage(ms, upsertType) {
     let groupInfo = null;
     let groupName = '';
     try {
-        groupInfo = isGroup ? await client.groupMetadata(from).catch(() => null) : null;
+        groupInfo = isGroup ? await Promise.race([
+            client.groupMetadata(from).catch(() => null),
+            new Promise(resolve => setTimeout(() => resolve(null), 5000))
+        ]) : null;
         groupName = groupInfo?.subject || '';
     } catch (err) {
         KeithLogger.error("Group metadata error:", err);
@@ -3733,7 +3746,7 @@ if (!isCommandMessage) {
     await safeDetector('forward', () => forwardMediaToInbox(client, ms));
     await safeDetector('socialdl', () => detectAndDownloadSocialMedia(client, ms));
 }
-if (isCommandMessage) console.log(`[CommandHandler] cmd=${cmd} from=${sender} chat=${from} prefix=${JSON.stringify(currentPrefix)} type=${upsertType}`);
+if (isCommandMessage) console.log(`[CommandHandler] cmd=${cmd} from=${sender} chat=${from} prefix=${JSON.stringify(currentPrefix)} type=${upsertType} fromMe=${!!ms.key.fromMe} super=${isSuperUser} mode=${botSettings.mode || 'unset'} registered=${evt.commands?.length || 0}`);
     //========================================================================================================================//========================================================================================================================
 
 
@@ -4039,6 +4052,7 @@ const reply = (teks) => {
 }
 
 client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
+    console.log(`[Upsert] type=${upsertType} count=${messages?.length || 0} chats=${(messages || []).map(m => `${m?.key?.remoteJid || '?'} fromMe=${!!m?.key?.fromMe} msg=${m?.message ? Object.keys(m.message).join(',') : 'empty'}`).join(' | ')} prefix=${JSON.stringify(getCurrentPrefix())} mode=${botSettings.mode || 'unset'}`);
     for (const ms of messages || []) {
         try { await handleSilvaMessage(ms, upsertType); }
         catch (error) { KeithLogger.error("Message handler error:", error); console.error("[CommandHandler] unhandled:", error?.stack || error); }
