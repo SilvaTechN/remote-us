@@ -2645,11 +2645,13 @@ async function startKeith() {
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" }))
             },
             getMessage: async (key) => {
-                if (store) {
-                    const msg = store.loadMessage(key.remoteJid, key.id)
-                        || (key.remoteJidAlt ? store.loadMessage(key.remoteJidAlt, key.id) : null);
-                    return msg?.message || undefined;
-                }
+                try {
+                    if (store) {
+                        const msg = store.loadMessage(key.remoteJid, key.id)
+                            || (key.remoteJidAlt ? store.loadMessage(key.remoteJidAlt, key.id) : null);
+                        return msg?.message || undefined;
+                    }
+                } catch (e) { console.log('[GetMessage] error', e?.message || e); }
                 return undefined;
             },
             connectTimeoutMs: 60000,
@@ -2792,6 +2794,26 @@ async function startKeith() {
         }
 
         KeithLogger.success(`Plugin Files Loaded: ${evt.commands?.length || 0} commands registered`);
+        // Cmds loader fetches remote plugins async: 0 here is normal, 0 after
+        // 25s is not. Log the count and re-require Cmds once if still empty.
+        setTimeout(() => console.log(`[Plugins] registered=${evt.commands?.length || 0} after 10s`), 10000).unref?.();
+        setTimeout(() => {
+            const n = evt.commands?.length || 0;
+            console.log(`[Plugins] registered=${n} after 25s`);
+            if (!n) {
+                try {
+                    const pluginsPath2 = path.join(__dirname, "Cmds");
+                    fs.readdirSync(pluginsPath2).forEach((f) => {
+                        if (path.extname(f).toLowerCase() === ".js") {
+                            const fp = path.join(pluginsPath2, f);
+                            delete require.cache[require.resolve(fp)];
+                            require(fp);
+                        }
+                    });
+                    console.log('[Plugins] re-required Cmds after empty registration');
+                } catch (e) { console.error('[Plugins] reload failed:', e?.message || e); }
+            }
+        }, 25000).unref?.();
 
    let lastCallTime = 0;
 const callDelay = 5000; // 5 seconds between messages to prevent spam
@@ -4154,7 +4176,7 @@ const reply = (teks) => {
 }
 
 client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
-    console.log(`[Upsert] type=${upsertType} count=${messages?.length || 0} chats=${(messages || []).map(m => `${m?.key?.remoteJid || '?'} fromMe=${!!m?.key?.fromMe} msg=${m?.message ? Object.keys(m.message).join(',') : 'empty'}`).join(' | ')} prefix=${JSON.stringify(getCurrentPrefix())} mode=${botSettings.mode || 'unset'}`);
+    console.log(`[Upsert] type=${upsertType} count=${messages?.length || 0} chats=${(messages || []).map(m => `${m?.key?.remoteJid || '?'} fromMe=${!!m?.key?.fromMe} msg=${m?.message ? Object.keys(m.message).join(',') : 'empty'} stub=${m?.messageStubType ?? '-'} stubParams=${JSON.stringify(m?.messageStubParameters || [])} category=${m?.category || '-'}`).join(' | ')} prefix=${JSON.stringify(getCurrentPrefix())} mode=${botSettings.mode || 'unset'}`);
     for (const ms of messages || []) {
         try { await handleSilvaMessage(ms, upsertType); }
         catch (error) { KeithLogger.error("Message handler error:", error); console.error("[CommandHandler] unhandled:", error?.stack || error); }
@@ -4208,6 +4230,7 @@ const chalk = require('chalk');
                 chalk.blueBright(' is now active and connected!\n'));
 
     KeithLogger.success("✅ silva md is active , enjoy 😀");
+    try { console.log(`[EventBuffer] isBuffering=${typeof client.ev.isBuffering === 'function' ? client.ev.isBuffering() : 'unknown'}`); client.ev.flush?.(); } catch (_) {}
     reconnectAttempts = 0;
     Promise.resolve(startAutoBio()).catch(err => KeithLogger.warning(`AutoBio error: ${err.message}`));
     try { botExpirationDate(); } catch (err) { KeithLogger.warning(`Bot expiration error: ${err.message}`); }
@@ -4257,7 +4280,7 @@ const chalk = require('chalk');
             KeithLogger.warning("Connection lost from server, reconnecting...");
             setTimeout(() => reconnectWithRetry(), RECONNECT_DELAY);
         } else if (reason === DisconnectReason.connectionReplaced) {
-            KeithLogger.error("Connection replaced, another new session opened");
+            KeithLogger.error("Connection replaced: ANOTHER instance is running this same session (check duplicate Silva MD apps). Exiting so Heroku restarts will keep fighting it until duplicates are stopped.");
             process.exit(1);
         } else if (reason === DisconnectReason.loggedOut) {
             KeithLogger.error("Device logged out, delete session and scan again");
@@ -4588,7 +4611,16 @@ async function reconnectWithRetry() {
 process.on('unhandledRejection', (reason) => {
     const msg = String(reason?.message || reason || '');
     const stack = String(reason?.stack || '');
-    if (msg.includes('bad-request') && stack.includes('sendRetryRequest')) return; // known decrypt-retry noise
+    if (msg.includes('bad-request') && stack.includes('sendRetryRequest')) {
+        // Decrypt-retry failing = sender never resends = empty notify forever.
+        // Log it (rate-limited) instead of silencing: this is the no-response trail.
+        const now = Date.now();
+        if (!global.__retryLogAt || now - global.__retryLogAt > 60000) {
+            global.__retryLogAt = now;
+            console.error('[DecryptRetry] sendRetryRequest bad-request (sender resend will not happen):', msg);
+        }
+        return;
+    }
     console.error('[UnhandledRejection]', reason?.stack || reason?.message || reason);
     KeithLogger.error('Unhandled promise rejection:', reason);
 });
