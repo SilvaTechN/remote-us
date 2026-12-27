@@ -2298,15 +2298,57 @@ function createStatusReactor(client, {
             onDiagnostic('like', 'disabled');
             return;
         }
-        // Exact Keith format first: original key, LID-routed
-        // statusJidList [target, self], fixed messageId, ack tracked.
-        // Own status is allowed (user preference); list dedupes.
-        // One fallback only: every known identity (author/self LID+PN)
-        // in the list, in case WhatsApp LID addressing drops the
-        // LID-only reaction. No no-list/DM fallback: those ack
-        // invisibly and never display.
-        for (let attempt = 1; attempt <= 2 && !stopped; attempt++) {
+        // Diagnostic fix batch (2026-12-27): 500 bad-request was thrown
+        // by sendMessage pre-ack, so (1) refresh Signal sessions before
+        // attempt 1 (Keith did this; it had become dead code),
+        // (2) attempt 2 is PN-only [authorPn, selfPn] instead of the
+        // invalid mixed LID+PN identity list, (3) final attempt is the
+        // official-Baileys format with NO statusJidList (key carries
+        // participant), logged as format=official-no-list so an
+        // invisible ack can be told apart from a visible reaction.
+        // Own status is allowed (user preference); lists dedupe.
+        let self = accountJid(client.user?.lid) || accountJid(client.user?.id);
+        if (!self) { onError(Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' }), 'reaction'); return; }
+        const target = await routingJid(recipient);
+        self = await routingJid(self);
+        const emojis = String(settings.statusLikeEmojis || '💚')
+            .split(',').map(emoji => emoji.trim()).filter(Boolean);
+        if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '💚';
+        // Resolve PN identities once for the PN-only attempt.
+        let authorPn = phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
+            phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) ||
+            (author.endsWith('@s.whatsapp.net') ? author : null) ||
+            (recipient.endsWith('@s.whatsapp.net') ? recipient : null);
+        if (!authorPn && target.endsWith('@lid')) {
+            const resolved = await Promise.resolve(client.signalRepository?.lidMapping?.getPNForLID?.(target)).catch(() => null);
+            authorPn = phoneJid(resolved?.jid || resolved);
+        }
+        let selfPn = accountJid(client.user?.phoneNumber) ||
+            (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
+        if (!selfPn && self.endsWith('@lid')) {
+            const resolved = await Promise.resolve(client.signalRepository?.lidMapping?.getPNForLID?.(self)).catch(() => null);
+            selfPn = phoneJid(resolved?.jid || resolved);
+        }
+        const attempts = [{ format: 'keith-lid-list', statusJidList: [...new Set([target, self])] }];
+        if (authorPn && selfPn) {
+            attempts.push({ format: 'pn-only-list', statusJidList: [...new Set([authorPn, selfPn])] });
+        } else {
+            console.log(`[AutoStatus:like] pn-only attempt skipped authorPn=${authorPn || 'none'} selfPn=${selfPn || 'none'}`);
+        }
+        attempts.push({ format: 'official-no-list', statusJidList: null });
+        // Restore Keith's session refresh before the first send.
+        try {
+            console.log(`[AutoStatus:like] refreshSessions target=${target} self=${self}`);
+            await refreshSessions(target, self);
+            console.log('[AutoStatus:like] refreshSessions ok');
+        } catch (error) {
+            console.log(`[AutoStatus:like] refreshSessions failed (continuing) msg=${error.message}\n${error.stack || error}`);
+        }
+        for (let i = 0; i < attempts.length && !stopped; i++) {
+            const attempt = i + 1;
+            const { format, statusJidList } = attempts[i];
             let acknowledgement;
+            let phase = 'pre-ack-send';
             try {
                 await pace();
                 if (stopped || record.expires <= now()) return;
@@ -2315,49 +2357,30 @@ function createStatusReactor(client, {
                     onDiagnostic('like', 'disabled');
                     return;
                 }
-                let self = accountJid(client.user?.lid) || accountJid(client.user?.id);
-                if (!self) throw Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' });
-                const target = await routingJid(recipient);
-                self = await routingJid(self);
-                const emojis = String(settings.statusLikeEmojis || '💚')
-                    .split(',').map(emoji => emoji.trim()).filter(Boolean);
-                if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '💚';
-                let statusJidList = [...new Set([target, self])];
-                if (attempt === 2) {
-                    const selfPn = accountJid(client.user?.phoneNumber) ||
-                        (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
-                    let authorPn = phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
-                        phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) || null;
-                    if (!authorPn && target.endsWith('@lid')) {
-                        const resolved = await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null);
-                        authorPn = phoneJid(resolved?.jid || resolved);
-                    }
-                    statusJidList = [...new Set([target, authorPn, self, selfPn].filter(Boolean))];
-                    record.messageId = randomBytes(16).toString('hex').toUpperCase();
-                }
+                if (attempt > 1) record.messageId = randomBytes(16).toString('hex').toUpperCase();
                 lastAttempt = now();
                 sentAt.push(lastAttempt);
                 onDiagnostic('like', 'attempt');
-                console.log(`[AutoStatus:like] attempt=${attempt} author=${author} list=${JSON.stringify(statusJidList)} emoji=${record.emoji}`);
+                console.log(`[AutoStatus:like] attempt=${attempt} format=${format} source=${record.source || 'upsert'} author=${author} participant=${key.participant || 'none'} fromMe=${key.fromMe} list=${statusJidList ? JSON.stringify(statusJidList) : 'none'} emoji=${record.emoji}`);
                 acknowledgement = expectAck(record.messageId);
+                const options = { messageId: record.messageId };
+                if (statusJidList) options.statusJidList = statusJidList;
                 const result = await client.sendMessage(STATUS_JID, {
                     react: { key: { ...key }, text: record.emoji }
-                }, {
-                    statusJidList,
-                    messageId: record.messageId
-                });
+                }, options);
+                phase = 'ack-wait';
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
                 await acknowledgement.promise;
                 record.done = true;
-                console.log(`[AutoStatus:like] ack ok attempt=${attempt} author=${author}`);
+                console.log(`[AutoStatus:like] ack ok attempt=${attempt} format=${format} author=${author}`);
                 onDiagnostic('like', 'success');
                 return;
             } catch (error) {
                 if (stopped) return;
                 acknowledgement?.cancel();
                 const code = Number(error.output?.statusCode || error.statusCode);
-                console.log(`[AutoStatus:like] attempt=${attempt} error code=${code} msg=${error.message}`);
-                if (attempt === 2) {
+                console.log(`[AutoStatus:like] attempt=${attempt} format=${format} phase=${phase} error code=${code} msg=${error.message}\n${error.stack || error}`);
+                if (attempt === attempts.length) {
                     onError(error, 'reaction');
                     return;
                 }
@@ -2368,6 +2391,11 @@ function createStatusReactor(client, {
         }
     }
 
+    // Index by raw status id too: a CB:status stanza and the real
+    // messages.upsert can carry different author identities (LID vs
+    // PN) for the same status, so author-keyed dedupe alone let the
+    // fabricated stanza key win. Prefer the real upsert key.
+    const byStatusId = new Map();
     function handleUpsert({ messages = [] } = {}) {
         if (stopped) return Promise.resolve();
         prune();
@@ -2376,8 +2404,23 @@ function createStatusReactor(client, {
             const entry = statusEntry(msg, client, now());
             if (!entry) continue;
             const { author, expires, id, key } = entry;
-            if (pending.has(id)) {
-                jobs.push(pending.get(id));
+            const isStanza = !msg.message;
+            const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
+                .map(accountJid).find(jid => jid?.endsWith('@lid'));
+            const recipient = lid || phoneJid(msg.key.participantPn) ||
+                phoneJid(msg.key.participantAlt) || phoneJid(msg.key.remoteJidAlt) ||
+                phoneJid(msg.key.senderPn) || author;
+            const existing = byStatusId.get(key.id) ||
+                (pending.has(id) ? { record: state.get(id), job: pending.get(id) } : null);
+            if (existing) {
+                if (!isStanza && existing.record && existing.record.source === 'stanza' && !existing.record.done) {
+                    existing.record.key = key;
+                    existing.record.author = author;
+                    existing.record.recipient = recipient;
+                    existing.record.source = 'upsert';
+                    console.log(`[AutoStatus:like] upgraded stanza key to real upsert key id=${key.id} author=${author}`);
+                }
+                if (existing.job) jobs.push(existing.job);
                 continue;
             }
             let record = state.get(id);
@@ -2386,17 +2429,23 @@ function createStatusReactor(client, {
                 record = { expires, done: false, messageId: randomBytes(16).toString('hex').toUpperCase() };
                 state.set(id, record);
             }
-
-
-            console.log(`[AutoStatus:like] received id=${key.id} author=${author}`);
-            const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
-                .map(accountJid).find(jid => jid?.endsWith('@lid'));
-            const recipient = lid || phoneJid(msg.key.participantPn) ||
-                phoneJid(msg.key.participantAlt) || phoneJid(msg.key.remoteJidAlt) ||
-                phoneJid(msg.key.senderPn) || author;
-            const job = tail.catch(() => {}).then(() => react(key, author, recipient, record))
-                .finally(() => { pending.delete(id); prune(); });
+            record.key = key;
+            record.author = author;
+            record.recipient = recipient;
+            record.source = isStanza ? 'stanza' : 'upsert';
+            console.log(`[AutoStatus:like] received id=${key.id} author=${author} source=${record.source}`);
+            const job = tail.catch(() => {}).then(async () => {
+                // Give the real upsert a brief window to replace a
+                // fabricated stanza key before reacting.
+                if (record.source === 'stanza') await sleep(2000);
+                return react(record.key, record.author, record.recipient, record);
+            }).finally(() => {
+                pending.delete(id);
+                if (byStatusId.get(key.id)?.record === record) byStatusId.delete(key.id);
+                prune();
+            });
             pending.set(id, job);
+            byStatusId.set(key.id, { record, job });
             tail = job;
             jobs.push(job);
         }
