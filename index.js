@@ -1,3 +1,4 @@
+console.log('[SilvaMD] remote version=2026-12-27-keith-lid-autolike-v2');
 const {
     default: keithConnect,
     Browsers,
