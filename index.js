@@ -2622,9 +2622,6 @@ async function startKeith() {
 
         client = keithConnect(keithSock);
 
-        if (client?.ev && typeof client.ev.buffer === 'function') {
-            client.ev.buffer = () => {};
-        }
 
         // [WA-EVENT] raw event diagnostics. Set DEBUG_EVENTS=true on the host to log
         // every event WhatsApp delivers, so we can confirm whether status broadcasts
@@ -3268,8 +3265,7 @@ function isStatusBroadcastMessage(message) {
 }
 
 //========================================================================================================================
-client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
-    const ms = messages[0];
+async function handleSilvaMessage(ms, upsertType) {
     try {
         const k = ms?.key || {};
         const lidJid = [k.remoteJid, k.participant, k.participantLid, k.remoteJidAlt, k.participantAlt].find(j => j?.endsWith('@lid'));
@@ -3606,9 +3602,12 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         || finalSuperUsers.includes(standardizeJid(sender));
     if (isGroup) global.trackMessage(from, sender);
 
-    const text = ms.message?.conversation ||
-                ms.message?.extendedTextMessage?.text ||
-                ms.message?.imageMessage?.caption ||
+    const unwrappedMsg = ms.message?.ephemeralMessage?.message || ms.message?.viewOnceMessage?.message || ms.message?.viewOnceMessageV2?.message || ms.message?.deviceSentMessage?.message || ms.message;
+    const text = unwrappedMsg?.conversation ||
+                unwrappedMsg?.extendedTextMessage?.text ||
+                unwrappedMsg?.imageMessage?.caption ||
+                unwrappedMsg?.videoMessage?.caption ||
+                unwrappedMsg?.documentMessage?.caption ||
                 '';
     const args = typeof text === 'string' ? text.trim().split(/\s+/).slice(1) : [];
     // In no-prefix mode every plain message is a potential command, so only live messages count:
@@ -3713,34 +3712,28 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     //antilink
     // In your main messages.upsert event, after all variables are defined:
 //await detectAndHandleLinks(client, ms, isSuperUser);
-await detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
-
-
-
-await detectAndHandleSpam(client, ms, isSuperUser);
-
-
-await detectAndHandleAutoBlock(client, ms, isSuperUser);
-
-
-//await detectAndHandleTag(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
-
-  await detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin);
-
-
- await detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser);
-
-await detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin);
-
-await detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser); //
-
-await detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser); // Add this
-
-    // Add this line
-    await handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms);
-   await forwardMediaToInbox(client, ms);
-  //await detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
-    await detectAndDownloadSocialMedia(client, ms);
+// Benchmark-aligned: pre-command detectors must never block/kill command dispatch.
+// Each is timeout-guarded and error-isolated; chatbot/social/forward skip commands
+// (benchmark handleChatbot returns early on isCommandMessage).
+const safeDetector = async (name, fn) => {
+    try {
+        await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' timeout')), 4000))]);
+    } catch (e) { KeithLogger.warning(`[Detector:${name}] ${e?.message || e}`); }
+};
+await safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isSuperUser));
+await safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser));
+await safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin));
+await safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser));
+await safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin));
+await safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+await safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+if (!isCommandMessage) {
+    await safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms));
+    await safeDetector('forward', () => forwardMediaToInbox(client, ms));
+    await safeDetector('socialdl', () => detectAndDownloadSocialMedia(client, ms));
+}
+if (isCommandMessage) console.log(`[CommandHandler] cmd=${cmd} from=${sender} chat=${from} prefix=${JSON.stringify(currentPrefix)} type=${upsertType}`);
     //========================================================================================================================//========================================================================================================================
 
 
@@ -3764,6 +3757,7 @@ await detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin
             ))
             : null;
 
+        if (!keithCmd) KeithLogger.warning(`[CommandHandler] unknown command: ${cmd} (registered=${evt.commands?.length || 0})`);
         if (keithCmd) {
             const currentMode = botSettings.mode || mode;
             if (currentMode?.toLowerCase() === "private" && !isSuperUser) {
@@ -4042,8 +4036,14 @@ const reply = (teks) => {
             }
         }
     }
-});
+}
 
+client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
+    for (const ms of messages || []) {
+        try { await handleSilvaMessage(ms, upsertType); }
+        catch (error) { KeithLogger.error("Message handler error:", error); console.error("[CommandHandler] unhandled:", error?.stack || error); }
+    }
+});
 //========================================================================================================================
 // Connection handling
 //========================================================================================================================
