@@ -2,6 +2,69 @@ const axios = require('axios');
 const { keith } = require('../commandHandler');
 const { globalContextInfo } = require('../lib/globalContextInfo');
 
+// ---- Obed Tech API music fallback (apis.obedtech.co.ke) ----
+// Fallback only: primary Silva API is always tried first. Obed has no
+// key/SLA, so every call is timed out and the audio is size/type checked
+// before sending. Note: Obed stream_audio returns an HTML player page,
+// not audio, so only the download_audio link from search results is used.
+const OBED_API = 'https://apis.obedtech.co.ke/api/v1';
+const OBED_MAX_BYTES = 64 * 1024 * 1024; // WhatsApp document-safe ceiling
+
+async function obedSearchFirst(query) {
+  const res = await axios.get(`${OBED_API}/youtube/search?q=${encodeURIComponent(query)}`, { timeout: 20000 });
+  const results = res.data?.results;
+  if (!Array.isArray(results) || results.length === 0) return null;
+  return results;
+}
+
+async function obedAudio(query) {
+  // Returns { buffer, title } or null. Throws only on unexpected errors.
+  let searchQuery = query;
+  const ytId = String(query).match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i)?.[1];
+  if (ytId) searchQuery = ytId;
+  const results = await obedSearchFirst(searchQuery);
+  if (!results) return null;
+  const ordered = ytId
+    ? [...results.filter(r => r.id === ytId), ...results.filter(r => r.id !== ytId)]
+    : results;
+  for (const item of ordered.slice(0, 3)) {
+    const link = item.download_audio;
+    if (!link || !/^https:\/\//i.test(link)) continue;
+    try {
+      const dl = await axios.get(link, {
+        timeout: 90000,
+        responseType: 'arraybuffer',
+        maxContentLength: OBED_MAX_BYTES,
+        maxBodyLength: OBED_MAX_BYTES,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      const type = String(dl.headers?.['content-type'] || '');
+      const buffer = Buffer.from(dl.data);
+      if (!/audio\/|octet-stream/i.test(type)) continue;
+      if (buffer.length < 100 * 1024 || buffer.length > OBED_MAX_BYTES) continue;
+      return { buffer, title: item.title || query };
+    } catch (e) {
+      console.error('Obed fallback download failed:', e.message);
+    }
+  }
+  return null;
+}
+
+async function obedSpotifyAudio(query) {
+  // Spotify fallback: Obed spotify search -> track title/artist ->
+  // Obed YouTube search download_audio (its spotify stream is a player page).
+  const res = await axios.get(`${OBED_API}/spotify/search?q=${encodeURIComponent(query)}`, { timeout: 20000 });
+  const track = res.data?.results?.[0];
+  if (!track) return null;
+  const artists = Array.isArray(track.artists) ? track.artists.join(' ') : (track.artist || '');
+  const label = `${track.title || track.name || query} ${artists}`.trim();
+  const audio = await obedAudio(label);
+  if (!audio) return null;
+  return { ...audio, title: label, cover: track.cover || track.thumbnail || null, url: track.url || null };
+}
+// ---- end Obed fallback ----
+
+
 //========================================================================================================================
 //========================================================================================================================
 //========================================================================================================================
@@ -157,9 +220,9 @@ keith({
   description: "Download Video from Youtube"
 },
 async (from, client, conText) => {
-   const { q, mek, api, contactMessage} = conText;
+   const { q, mek, api, contactMessage, reply} = conText;
 
-  if (!q) return;
+  if (!q) return reply("❌ Provide a song name or YouTube link.\nExample: .play Sauti Sol Sura Yako");
 
   try {
     let videoUrl;
@@ -168,21 +231,21 @@ async (from, client, conText) => {
     if (q.match(/(youtube\.com|youtu\.be)/i)) {
       videoUrl = q;
       const videoId = videoUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i)?.[1];
-      if (!videoId) return;
+      if (!videoId) throw new Error("Invalid YouTube link");
       videoTitle = "YouTube Audio";
     } else {
-      const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`);
+      const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`, { timeout: 30000 });
       const videos = searchResponse.data?.result;
-      if (!Array.isArray(videos) || videos.length === 0) return;
+      if (!Array.isArray(videos) || videos.length === 0) throw new Error("No results from primary search");
 
       const firstVideo = videos[0];
       videoUrl = firstVideo.url;
       videoTitle = firstVideo.title;
     }
 
-    const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`);
+    const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`, { timeout: 60000 });
     const downloadUrl = downloadResponse.data?.result;
-    if (!downloadUrl) return;
+    if (!downloadUrl) throw new Error("Primary download gave no link");
 
     const fileName = `${videoTitle}.mp3`.replace(/[^\w\s.-]/gi, '');
 
@@ -198,8 +261,26 @@ async (from, client, conText) => {
       fileName
     }, { quoted: contactMessage });
 
-  } catch (error) {
-    console.error("Error during download process:", error);
+  } catch (primaryError) {
+    console.error("play primary failed, trying Obed fallback:", primaryError.message);
+    try {
+      const fallback = await obedAudio(q);
+      if (!fallback) return reply("❌ Song download failed on both sources. Try another song name or link.");
+      const fileName = `${fallback.title}.mp3`.replace(/[^\w\s.-]/gi, '');
+      await client.sendMessage(from, {
+        audio: fallback.buffer,
+        mimetype: "audio/mpeg",
+        fileName
+      }, { quoted: contactMessage });
+      await client.sendMessage(from, {
+        document: fallback.buffer,
+        mimetype: "audio/mpeg",
+        fileName
+      }, { quoted: contactMessage });
+    } catch (fallbackError) {
+      console.error("play Obed fallback failed:", fallbackError.message);
+      return reply("❌ Song download failed on both sources. Try again later.");
+    }
   }
 });
 
@@ -587,16 +668,16 @@ keith({
   description: "Download track from Spotify"
 },
 async (from, client, conText) => {
-  const { q, mek, api } = conText;
+  const { q, mek, api, reply } = conText;
 
-  if (!q) return;
+  if (!q) return reply("❌ Provide a song name.\nExample: .spotify Sauti Sol Suzanna");
 
   try {
     const apiUrl = `${api}/download/spotify?q=${encodeURIComponent(q)}`;
     const response = await axios.get(apiUrl, { timeout: 100000 });
     const track = response.data?.result?.track;
 
-    if (!track?.downloadLink) return;
+    if (!track?.downloadLink) throw new Error("Primary Spotify download gave no link");
 
     const fileName = `${track.title}.mp3`.replace(/[^\w\s.-]/gi, '');
     const contextInfo = {
@@ -631,8 +712,27 @@ async (from, client, conText) => {
       }
     }, { quoted: mek });
 
-  } catch (error) {
-    console.error("Spotify download error:", error);
+  } catch (primaryError) {
+    console.error("spotify primary failed, trying Obed fallback:", primaryError.message);
+    try {
+      if (/open\.spotify\.com/i.test(q)) return reply("❌ Spotify link download failed. Try the song name instead: .spotify <song name>");
+      const fallback = await obedSpotifyAudio(q);
+      if (!fallback) return reply("❌ Spotify download failed on both sources. Try another song name.");
+      const fileName = `${fallback.title}.mp3`.replace(/[^\w\s.-]/gi, '');
+      await client.sendMessage(from, {
+        audio: fallback.buffer,
+        mimetype: "audio/mpeg",
+        fileName
+      }, { quoted: mek });
+      await client.sendMessage(from, {
+        document: fallback.buffer,
+        mimetype: "audio/mpeg",
+        fileName
+      }, { quoted: mek });
+    } catch (fallbackError) {
+      console.error("spotify Obed fallback failed:", fallbackError.message);
+      return reply("❌ Spotify download failed on both sources. Try again later.");
+    }
   }
 });
 

@@ -2882,19 +2882,33 @@ async (from, client, conText) => {
         : "🎙️ *Group Voice Chat*\n\nWhatsApp did not give a call link. Tap the voice-chat icon at the top of this group to start it."
     }, { quoted: mek });
     if (q) {
-      let videoUrl, videoTitle = q;
-      if (/(youtube\.com|youtu\.be)/i.test(q)) {
-        videoUrl = q;
-      } else {
-        const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`, { timeout: 30000 });
-        const videos = searchResponse.data?.result;
-        if (!Array.isArray(videos) || videos.length === 0) return reply("❌ Song not found.");
-        videoUrl = videos[0].url;
-        videoTitle = videos[0].title;
+      let downloadUrl = null, videoTitle = q;
+      try {
+        let videoUrl;
+        if (/(youtube\.com|youtu\.be)/i.test(q)) {
+          videoUrl = q;
+        } else {
+          const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`, { timeout: 30000 });
+          const videos = searchResponse.data?.result;
+          if (!Array.isArray(videos) || videos.length === 0) throw new Error("Song not found on primary search");
+          videoUrl = videos[0].url;
+          videoTitle = videos[0].title;
+        }
+        const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`, { timeout: 60000 });
+        downloadUrl = downloadResponse.data?.result;
+        if (!downloadUrl) throw new Error("Primary download gave no link");
+      } catch (primaryError) {
+        // Obed Tech fallback (music only): search, then download_audio link.
+        console.error("voicechat song primary failed, trying Obed fallback:", primaryError.message);
+        try {
+          const ytId = q.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i)?.[1];
+          const obed = await axios.get(`https://apis.obedtech.co.ke/api/v1/youtube/search?q=${encodeURIComponent(ytId || q)}`, { timeout: 20000 });
+          const results = obed.data?.results || [];
+          const item = (ytId && results.find(r => r.id === ytId)) || results[0];
+          if (item?.download_audio) { downloadUrl = item.download_audio; videoTitle = item.title || q; }
+        } catch (e) { console.error("voicechat Obed fallback failed:", e.message); }
       }
-      const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`, { timeout: 60000 });
-      const downloadUrl = downloadResponse.data?.result;
-      if (!downloadUrl) return reply("❌ Could not download that song.");
+      if (!downloadUrl) return reply("❌ Could not download that song on either source.");
       await client.sendMessage(from, {
         audio: { url: downloadUrl },
         mimetype: "audio/mpeg",
