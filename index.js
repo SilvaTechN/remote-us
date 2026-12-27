@@ -2060,15 +2060,17 @@ function statusPayload(message) {
 
 
 function statusEntry(msg, client, now = Date.now()) {
-    if (msg?.key?.remoteJid !== STATUS_JID || !msg.key.id) return null;
+    if (msg?.key?.remoteJid !== STATUS_JID || msg.key.fromMe || !msg.key.id) return null;
     if (!statusPayload(msg.message) &&
         !(!msg.message && [2, 'CIPHERTEXT'].includes(msg.messageStubType))) return null;
     const rawAuthor = msg.key.participant || msg.participant || msg.key.participantLid ||
         msg.key.participantPn;
     const author = accountJid(rawAuthor);
     if (!author) return null;
+    const own = [client.user?.id, client.user?.lid].map(accountJid).filter(Boolean);
     const aliases = [author, msg.key.participantAlt, msg.key.participantLid,
         msg.key.participantPn, msg.key.remoteJidAlt, msg.key.senderPn].map(accountJid).filter(Boolean);
+    if (aliases.some(jid => own.includes(jid))) return null;
     const timestamp = Number(msg.messageTimestamp || 0) * 1000;
     const expires = timestamp > 0 ? timestamp + DAY : now + DAY;
     if (expires <= now) return null;
@@ -2286,108 +2288,61 @@ function createStatusReactor(client, {
     }
 
     async function react(key, author, recipient, record) {
+        // Benchmark barazaghost/REMOTE Keith3novcf.js (working) exact format:
+        // ONE format only - statusJidList [posterLID, selfLID], original key
+        // spread, fixed record.messageId across 3 attempts, refreshSessions
+        // ONLY on no-sessions error. Silva diagnostic attempts pn-only-list
+        // and official-no-list acked success invisibly (server acks stanza,
+        // reaction routed to PN/no recipients, poster never sees it) - removed.
         if (stopped || record.done || record.expires <= now()) return;
         let settings;
-        try {
-            settings = await getSettings();
-        } catch (error) {
-            onError(error, 'settings');
-            return;
-        }
-        if (!enabled(settings.autoLikeStatus)) {
-            onDiagnostic('like', 'disabled');
-            return;
-        }
-        // Diagnostic fix batch (2026-12-27): 500 bad-request was thrown
-        // by sendMessage pre-ack, so (1) refresh Signal sessions before
-        // attempt 1 (Keith did this; it had become dead code),
-        // (2) attempt 2 is PN-only [authorPn, selfPn] instead of the
-        // invalid mixed LID+PN identity list, (3) final attempt is the
-        // official-Baileys format with NO statusJidList (key carries
-        // participant), logged as format=official-no-list so an
-        // invisible ack can be told apart from a visible reaction.
-        // Own status is allowed (user preference); lists dedupe.
-        let self = accountJid(client.user?.lid) || accountJid(client.user?.id);
-        if (!self) { onError(Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' }), 'reaction'); return; }
-        const target = await routingJid(recipient);
-        self = await routingJid(self);
-        const emojis = String(settings.statusLikeEmojis || '💚')
-            .split(',').map(emoji => emoji.trim()).filter(Boolean);
-        if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '💚';
-        // Resolve PN identities once for the PN-only attempt.
-        let authorPn = phoneJid(key.participantPn) || phoneJid(key.participantAlt) ||
-            phoneJid(key.remoteJidAlt) || phoneJid(key.senderPn) ||
-            (author.endsWith('@s.whatsapp.net') ? author : null) ||
-            (recipient.endsWith('@s.whatsapp.net') ? recipient : null);
-        if (!authorPn && target.endsWith('@lid')) {
-            const resolved = await Promise.resolve(client.signalRepository?.lidMapping?.getPNForLID?.(target)).catch(() => null);
-            authorPn = phoneJid(resolved?.jid || resolved);
-        }
-        let selfPn = accountJid(client.user?.phoneNumber) ||
-            (accountJid(client.user?.id)?.endsWith('@s.whatsapp.net') ? accountJid(client.user?.id) : null);
-        if (!selfPn && self.endsWith('@lid')) {
-            const resolved = await Promise.resolve(client.signalRepository?.lidMapping?.getPNForLID?.(self)).catch(() => null);
-            selfPn = phoneJid(resolved?.jid || resolved);
-        }
-        const attempts = [{ format: 'keith-lid-list', statusJidList: [...new Set([target, self])] }];
-        if (authorPn && selfPn) {
-            attempts.push({ format: 'pn-only-list', statusJidList: [...new Set([authorPn, selfPn])] });
-        } else {
-            console.log(`[AutoStatus:like] pn-only attempt skipped authorPn=${authorPn || 'none'} selfPn=${selfPn || 'none'}`);
-        }
-        attempts.push({ format: 'official-no-list', statusJidList: null });
-        // Restore Keith's session refresh before the first send.
-        try {
-            console.log(`[AutoStatus:like] refreshSessions target=${target} self=${self}`);
-            await refreshSessions(target, self);
-            console.log('[AutoStatus:like] refreshSessions ok');
-        } catch (error) {
-            console.log(`[AutoStatus:like] refreshSessions failed (continuing) msg=${error.message}\n${error.stack || error}`);
-        }
-        for (let i = 0; i < attempts.length && !stopped; i++) {
-            const attempt = i + 1;
-            const { format, statusJidList } = attempts[i];
+        try { settings = await getSettings(); } catch (error) { onError(error, 'settings'); return; }
+        if (!enabled(settings.autoLikeStatus)) { onDiagnostic('like', 'disabled'); return; }
+        const own = accountJid(client.user?.id) || accountJid(client.user?.lid);
+        const ownLid = accountJid(client.user?.lid);
+        if (author === own || author === ownLid || recipient === own) return;
+        for (let attempt = 1; attempt <= 3 && !stopped; attempt++) {
             let acknowledgement;
-            let phase = 'pre-ack-send';
+            let target = recipient;
+            let self = own;
             try {
                 await pace();
                 if (stopped || record.expires <= now()) return;
                 settings = await getSettings();
-                if (!enabled(settings.autoLikeStatus)) {
-                    onDiagnostic('like', 'disabled');
-                    return;
-                }
-                if (attempt > 1) record.messageId = randomBytes(16).toString('hex').toUpperCase();
-                lastAttempt = now();
-                sentAt.push(lastAttempt);
-                onDiagnostic('like', 'attempt');
-                console.log(`[AutoStatus:like] attempt=${attempt} format=${format} source=${record.source || 'upsert'} author=${author} participant=${key.participant || 'none'} fromMe=${key.fromMe} list=${statusJidList ? JSON.stringify(statusJidList) : 'none'} emoji=${record.emoji}`);
+                if (!enabled(settings.autoLikeStatus)) { onDiagnostic('like', 'disabled'); return; }
+                self = accountJid(client.user?.lid) || accountJid(client.user?.id);
+                if (!self) throw Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' });
+                target = await routingJid(target);
+                self = await routingJid(self);
+                if (target === self) return;
+                const emojis = String(settings.statusLikeEmojis || '💚').split(',').map(e => e.trim()).filter(Boolean);
+                if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '💚';
+                lastAttempt = now(); sentAt.push(lastAttempt);
+                console.log(`[AutoStatus:like] attempt=${attempt} format=keith-lid-list source=${record.source || 'upsert'} author=${author} participant=${key.participant || 'none'} list=${JSON.stringify([...new Set([target, self])])} emoji=${record.emoji} messageId=${record.messageId}`);
                 acknowledgement = expectAck(record.messageId);
-                const options = { messageId: record.messageId };
-                if (statusJidList) options.statusJidList = statusJidList;
                 const result = await client.sendMessage(STATUS_JID, {
                     react: { key: { ...key }, text: record.emoji }
-                }, options);
-                phase = 'ack-wait';
+                }, {
+                    statusJidList: [...new Set([target, self])],
+                    messageId: record.messageId
+                });
                 if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
                 await acknowledgement.promise;
                 record.done = true;
-                console.log(`[AutoStatus:like] ack ok attempt=${attempt} format=${format} author=${author}`);
+                console.log(`[AutoStatus:like] ack ok attempt=${attempt} format=keith-lid-list author=${author}`);
                 onDiagnostic('like', 'success');
                 return;
             } catch (error) {
                 if (stopped) return;
                 acknowledgement?.cancel();
                 const code = Number(error.output?.statusCode || error.statusCode);
-                console.log(`[AutoStatus:like] attempt=${attempt} format=${format} phase=${phase} error code=${code} msg=${error.message}\n${error.stack || error}`);
-                if (attempt === attempts.length) {
-                    onError(error, 'reaction');
-                    return;
+                console.log(`[AutoStatus:like] attempt=${attempt} error code=${code} msg=${error.message}\n${error.stack || error}`);
+                if ([400, 401, 403, 404, 405, 410, 422].includes(code) || attempt === 3) { onError(error, 'reaction'); return; }
+                if (/no (?:open )?sessions?/i.test(error.message || '')) {
+                    try { await refreshSessions(target, self); } catch (e) { onError(e, 'session refresh'); }
                 }
-                await sleep(1000);
-            } finally {
-                acknowledgement?.cancel();
-            }
+                await sleep(attempt * 1000);
+            } finally { acknowledgement?.cancel(); }
         }
     }
 
