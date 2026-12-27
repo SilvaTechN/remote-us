@@ -3377,7 +3377,13 @@ async function handleSilvaMessage(ms, upsertType) {
                 .catch(e => console.log(`[LidMap] error ${e.message}`));
         }
     } catch (e) { console.log(`[LidMap] error ${e.message}`); }
-    if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) return;
+    if (!ms?.message || !ms?.key || isStatusBroadcastMessage(ms)) {
+        if (ms?.key?.remoteJid?.endsWith('@g.us') && upsertType === 'notify') {
+            console.error(`[Decrypt] empty group message chat=${ms.key.remoteJid} participant=${ms.key.participant||''} participantPn=${ms.key.participantPn||''} stub=${ms.messageStubType??'-'} - No session/decrypt failure; sender must resend, duplicate instances sharing session cause this`);
+            try { await client.requestPlaceholderResend?.(ms.key); } catch (e) { console.error('[Decrypt] placeholder resend failed:', e?.message||e); }
+        }
+        return;
+    }
 
 
 
@@ -3949,7 +3955,7 @@ const commandClient = new Proxy(client, {
 });
 
 const reply = (teks) => {
-    sendCommandMessage(from, { text: teks }, { quoted: contactMessage });
+    sendCommandMessage(from, { text: teks }, { quoted: ms });
 };
 
 

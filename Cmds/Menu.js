@@ -100,11 +100,14 @@ keith({
   }));
 
   const caption =
-    `👋 Hey, @${sender.split('@')[0]}\n\n` +
+    `👋 Hey, ${pushName || 'User'}\n\n` +
     `╭───〔 *${botname}* 〕──────┈\n` +
     `│✵│▸ 𝐓𝐎𝐓𝐀𝐋 𝐏𝐋𝐔𝐆𝐈𝐍𝐒: ${totalCommands}\n` +
     `╰──────────────────────⊷\n\n` +
-    ` Tap *Browse Categories* to see commands.`;
+    categories.map(cat => `╭─────「 ${cat} 」───┈⊷\n` + commandList[cat].map(c=>`│◦➛ ${conText.prefix||'.'}${c}`).join('\n')).join('\n\n') +
+    `\n\n> ${conText.prefix || '.'}menu2 (Full Text List)`;
+  // Plain text first: native-flow/product relay shows "couldn't load" on current WhatsApp.
+  return reply(caption);
 
   try {
     const imgUrl = botPic || 'https://files.catbox.moe/placeholder.jpg';
@@ -295,6 +298,7 @@ keith({
     menuText += `\n╰──────────────┈⊷\n\n`;
   });
 
+  return reply(menuText.trim());
   try {
     const imgUrl = botPic || 'https://files.catbox.moe/placeholder.jpg';
     const rawBuf = (await axios.get(imgUrl, { responseType: 'arraybuffer', timeout: 60000 })).data;
@@ -378,8 +382,7 @@ ${categories.map((cat, i) => `> │◦➛ ${i + 1}. ${cat}`).join("\n")}
   const quoted = locationQuoted(pushName);
 
   const sentMessage = await client.sendMessage(from, {
-    image: { url: botPic },
-    caption: menuText,
+    text: menuText,
     mentions: [sender],
     contextInfo: {
       quotedMessage: quoted.message,
