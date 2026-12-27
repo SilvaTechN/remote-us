@@ -166,6 +166,10 @@ const { initAntiLinkDB, getAntiLinkSettings, updateAntiLinkSettings, getWarnCoun
 const { initAntiStatusMentionDB, getAntiStatusMentionSettings, updateAntiStatusMentionSettings, getStatusWarnCount, incrementStatusWarnCount, resetStatusWarnCount, clearAllStatusWarns } = require('./database/antistatusmention');
 //const { initAntiSpamDB, getAntiSpamSettings, updateAntiSpamSettings, getSpamWarnCount, incrementSpamWarnCount, resetSpamWarnCount, clearAllSpamWarns, addUserMessageTimestamp, isUserSpamming } = require('./database/antispam');
 const { initPresenceDB } = require('./database/presence');
+// Benchmark (REMOTE Keith3novcf) has anti-status-post; host DB module may lag,
+// so load it guarded: missing module disables only this feature, never boot.
+let initAntiStatusPostDB=null,getAntiStatusPostSettings=null,incrementStatusPostWarnCount=null,resetStatusPostWarnCount=null;
+try { ({ initAntiStatusPostDB, getAntiStatusPostSettings, incrementStatusPostWarnCount, resetStatusPostWarnCount } = require('./database/antistatuspost')); } catch (_) {}
 const { initChatbotDB, saveConversation, getConversationHistory, clearConversationHistory, getLastConversation, getChatbotSettings, updateChatbotSettings, availableVoices } = require('./database/chatbot');
 const { initGroupEventsDB, getGroupEventsSettings } = require('./database/groupevents');
 const { DEFAULT_SESSION: STICKER_CMD_SESSION, initStickerCmdDB, getStickerHash, getStickerCommand, incrementStickerUsage } = require('./database/stickercmd');
@@ -187,6 +191,7 @@ async function initializeDatabases() {
         await initAutoBlockDB();
         await initAntiBotDB();
         await initAntiStatusMentionDB();
+        if (initAntiStatusPostDB) await initAntiStatusPostDB();
       //  await initAntiSpamDB();
         await initAntiStickerDB();
         await initPresenceDB();
@@ -747,13 +752,15 @@ async function handleChatbot(client, message, from, sender, isGroup, isSuperUser
         // Skip super users
         if (isSuperUser) return;
 
-        const text = message?.conversation ||
-                    message?.extendedTextMessage?.text ||
-                    message?.imageMessage?.caption || '';
+        const inner = message?.ephemeralMessage?.message || message?.viewOnceMessage?.message || message?.viewOnceMessageV2?.message || message;
+        const text = inner?.conversation ||
+                    inner?.extendedTextMessage?.text ||
+                    inner?.imageMessage?.caption ||
+                    inner?.videoMessage?.caption || '';
 
         // Check for image message for vision analysis
-        if (message?.imageMessage && text && (text.toLowerCase().includes('analyze') || text.toLowerCase().includes('what') || text.toLowerCase().includes('describe') || text.toLowerCase().includes('vision'))) {
-            return await handleVisionAnalysis(client, message, from, sender, quoted);
+        if (inner?.imageMessage && text && (text.toLowerCase().includes('analyze') || text.toLowerCase().includes('what') || text.toLowerCase().includes('describe') || text.toLowerCase().includes('vision'))) {
+            return await handleVisionAnalysis(client, inner, from, sender, quoted);
         }
 
         if (!text) return;
@@ -765,10 +772,18 @@ async function handleChatbot(client, message, from, sender, isGroup, isSuperUser
         if (isGroup) {
             // Group handling based on trigger
             if (settings.trigger === 'mention') {
+                // Benchmark: match mentionedJid/quoted participant against bot
+                // PN+LID identities, not only "@number" text (fails on LID).
+                const botIds = [client.user?.id, client.user?.lid, client.user?.jid].filter(Boolean)
+                    .map(j => String(j).split(':')[0].toLowerCase());
+                const ctx = inner?.extendedTextMessage?.contextInfo || {};
+                const mentioned = (ctx.mentionedJid || []).some(j => botIds.includes(String(j).split(':')[0].toLowerCase()));
+                const quotedBot = [ctx.participant, ctx.participantAlt, ctx.participantPn].filter(Boolean)
+                    .some(j => botIds.includes(String(j).split(':')[0].toLowerCase()));
                 const botMention = `@${client.user.id.split(':')[0]}`;
-                if (text.includes(botMention)) {
+                if (mentioned || quotedBot || text.includes(botMention)) {
                     shouldRespond = true;
-                    cleanMessage = text.replace(botMention, '').trim();
+                    cleanMessage = text.replace(botMention, '').trim() || text.trim();
                 }
             } else if (settings.trigger === 'all') {
                 shouldRespond = true;
@@ -1234,6 +1249,41 @@ async function detectAndHandleStatusMention(client, message, isBotAdmin, isAdmin
 // Check for status mention messages
 
 //========================================================================================================================
+function isGroupStatusPost(message) {
+    const wanted = ['groupStatusMessage', 'groupStatusMessageV2'];
+    const walk = (node, depth) => {
+        if (!node || typeof node !== 'object' || depth > 5 || Buffer.isBuffer(node)) return false;
+        return Object.keys(node).some(k => wanted.includes(k) || walk(node[k], depth + 1));
+    };
+    return walk(message, 0);
+}
+async function detectAndHandleStatusPost(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser) {
+    try {
+        if (!getAntiStatusPostSettings || !message?.message || message.key.fromMe) return;
+        const from = message.key.remoteJid;
+        if (!from?.endsWith('@g.us') || !isGroupStatusPost(message.message)) return;
+        const sender = message.key.participantPn || message.key.participant || from;
+        const settings = await getAntiStatusPostSettings(from);
+        if (!settings || settings.status === 'off' || isSuperUser || isAdmin || isSuperAdmin || !isBotAdmin) return;
+        await client.sendMessage(from, { delete: { remoteJid: from, fromMe: false, id: message.key.id, participant: message.key.participant || sender } }).catch(() => {});
+        if (settings.action === 'remove') {
+            await client.groupParticipantsUpdate(from, [sender], 'remove').catch(() => {});
+            await client.sendMessage(from, { text: `🚫 @${sender.split('@')[0]} removed for posting a status to the group!`, mentions: [sender] });
+            if (resetStatusPostWarnCount) resetStatusPostWarnCount(from, sender);
+        } else if (settings.action === 'warn' && incrementStatusPostWarnCount) {
+            const warnCount = incrementStatusPostWarnCount(from, sender);
+            if (warnCount >= (settings.warn_limit || 3)) {
+                await client.groupParticipantsUpdate(from, [sender], 'remove').catch(() => {});
+                await client.sendMessage(from, { text: `🚫 @${sender.split('@')[0]} removed after ${warnCount} warnings for posting status to the group!`, mentions: [sender] });
+                if (resetStatusPostWarnCount) resetStatusPostWarnCount(from, sender);
+            } else {
+                await client.sendMessage(from, { text: `⚠️ Warning ${warnCount}/${settings.warn_limit || 3} @${sender.split('@')[0]}! No posting status to this group!`, mentions: [sender] });
+            }
+        } else {
+            await client.sendMessage(from, { text: `🗑️ @${sender.split('@')[0]} - Status post deleted! Posting status to this group is not allowed.`, mentions: [sender] });
+        }
+    } catch (e) { console.error('Anti-status-post error:', e?.message || e); }
+}
 // Auto-Block detection function (DM only)
 //========================================================================================================================
 async function detectAndHandleAutoBlock(client, message, isSuperUser) {
@@ -2539,6 +2589,19 @@ function attachStatusHandlers(client, { getSettings: rawGetSettings } = {}) {
     };
 }
 
+// Benchmark keithGroupMetadata: 30s cache so every group message does not
+// pay a fresh groupMetadata round-trip (was up to 5s before dispatch).
+const silvaGroupMetaCache = new Map();
+async function silvaGroupMetadata(jid) {
+    const hit = silvaGroupMetaCache.get(jid);
+    if (hit && Date.now() - hit.at < 30000) return hit.meta;
+    const meta = await client.groupMetadata(jid);
+    if (meta) {
+        silvaGroupMetaCache.set(jid, { at: Date.now(), meta });
+        if (silvaGroupMetaCache.size > 200) silvaGroupMetaCache.delete(silvaGroupMetaCache.keys().next().value);
+    }
+    return meta;
+}
 async function startKeith() {
     try {
         // Load settings before starting
@@ -3206,7 +3269,7 @@ client.ev.on("messages.upsert", async ({ messages }) => {
     const remoteJid = ms.key.remoteJid;
     const senderJid = ms.key.participant || ms.key.remoteJid;
     const senderNumber = senderJid.split('@')[0];
-    const isPrivate = remoteJid.endsWith('@lid');
+    const isPrivate = remoteJid.endsWith('@lid') || remoteJid.endsWith('@s.whatsapp.net');
 
     // Get current settings
     const greetSettings = await getGreetSettings();
@@ -3256,7 +3319,7 @@ client.ev.on("messages.upsert", async ({ messages }) => {
             const settings = await getAutoReadSettings();
 
             if (settings.status) {
-                const isPrivate = mek.key.remoteJid.endsWith('@lid');
+                const isPrivate = mek.key.remoteJid.endsWith('@lid') || mek.key.remoteJid.endsWith('@s.whatsapp.net');
                 const isGroup = mek.key.remoteJid.endsWith('@g.us');
 
                 const shouldReadPrivate = settings.chatTypes.includes('private') && isPrivate;
@@ -3351,10 +3414,10 @@ async function handleSilvaMessage(ms, upsertType) {
        // ====== AUTOMATICALLY SAVE USER JID ======
     try {
     // Get the sender JID
-    const senderJid = ms.key.participant || ms.key.participantPn || ms.key.remoteJid;
+    const senderJid = ms.key.participantPn || ms.key.remoteJidAlt || ms.key.senderPn || ms.key.participant || ms.key.remoteJid;
 
-    // Don't save if: group chat OR from bot OR no sender JID
-    if (!ms.key.remoteJid.endsWith('@g.us') && !ms.key.fromMe && senderJid) {
+    // Benchmark: only save resolved phone-number JIDs, never bare @lid.
+    if (!ms.key.remoteJid.endsWith('@g.us') && !ms.key.fromMe && senderJid?.endsWith('@s.whatsapp.net')) {
         const saved = saveUserJid(senderJid);
         if (saved) {
             KeithLogger.info(`New user JID saved: ${senderJid}`);
@@ -3435,7 +3498,7 @@ async function handleSilvaMessage(ms, upsertType) {
     let groupName = '';
     try {
         groupInfo = isGroup ? await Promise.race([
-            client.groupMetadata(from).catch(() => null),
+            silvaGroupMetadata(from).catch(() => null),
             new Promise(resolve => setTimeout(() => resolve(null), 5000))
         ]) : null;
         groupName = groupInfo?.subject || '';
@@ -3531,12 +3594,13 @@ async function handleSilvaMessage(ms, upsertType) {
         ms.message.extendedTextMessage.contextInfo != null
         ? ms.message.extendedTextMessage.contextInfo.quotedMessage || []
         : [];
+    const bodyInner = ms.message?.ephemeralMessage?.message || ms.message?.viewOnceMessage?.message || ms.message?.viewOnceMessageV2?.message || ms.message?.deviceSentMessage?.message || ms.message;
     const body =
-        (type === 'conversation') ? ms.message.conversation :
-        (type === 'extendedTextMessage') ? ms.message.extendedTextMessage.text :
-        (type == 'imageMessage') && ms.message.imageMessage.caption ? ms.message.imageMessage.caption :
-        (type === 'documentMessage' && ms.message.documentMessage.caption) ? ms.message.documentMessage.caption :
-        (type == 'videoMessage') && ms.message.videoMessage.caption ? ms.message.videoMessage.caption : '';
+        bodyInner?.conversation ||
+        bodyInner?.extendedTextMessage?.text ||
+        bodyInner?.imageMessage?.caption ||
+        bodyInner?.documentMessage?.caption ||
+        bodyInner?.videoMessage?.caption || '';
 
     // Use database prefix instead of hardcoded one
     const currentPrefix = getCurrentPrefix();
@@ -3755,13 +3819,14 @@ const safeDetector = async (name, fn) => {
 };
 const runDetectors = async () => {
     await safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isSuperUser));
+    await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
     await safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser));
     await safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin));
     await safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser));
     await safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin));
     await safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
     await safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+    await safeDetector('antistatuspost', () => detectAndHandleStatusPost(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
 };
 if (isCommandMessage) {
     // Commands dispatch first; detectors still run, in the background.
@@ -3770,7 +3835,7 @@ if (isCommandMessage) {
     await runDetectors();
 }
 if (!isCommandMessage) {
-    await safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms));
+    await safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms, pushName, groupName));
     await safeDetector('forward', () => forwardMediaToInbox(client, ms));
     await safeDetector('socialdl', () => detectAndDownloadSocialMedia(client, ms));
 }
@@ -3939,13 +4004,13 @@ const reply = (teks) => {
                 }
 
                 client.getJidFromLid = async (lid) => {
-                    const groupMetadata = await client.groupMetadata(from);
+                    const groupMetadata = await silvaGroupMetadata(from);
                     const match = groupMetadata.participants.find(p => p.lid === lid || p.id === lid);
                     return match?.pn || null;
                 };
 
                 client.getLidFromJid = async (jid) => {
-                    const groupMetadata = await client.groupMetadata(from);
+                    const groupMetadata = await silvaGroupMetadata(from);
                     const match = groupMetadata.participants.find(p => p.jid === jid || p.id === jid);
                     return match?.lid || null;
                 };
@@ -4220,6 +4285,20 @@ const chalk = require('chalk');
 //========================================================================================================================
 // Group Participants Update Handler (Welcome/Goodbye + Anti-Promote/Anti-Demote)
 //========================================================================================================================
+client.ev.on('group.join-request', async (request = {}) => {
+    try {
+        const groupJid = request.id || request.groupJid || request.remoteJid || request.chat;
+        const pd = request.participant || request.user || request.requester || request.jid;
+        const participant = typeof pd === 'string' ? pd : (pd?.jid || pd?.id || pd?.pn || pd?.phoneNumber || request.participantPn);
+        if (!groupJid || typeof participant !== 'string') return;
+        const joinSettings = await getGroupEventsSettings(groupJid);
+        if (!joinSettings?.autoApproveJoin && !joinSettings?.autoRejectJoin) return;
+        if (typeof client.groupRequestParticipantsUpdate !== 'function') return;
+        const action = joinSettings.autoApproveJoin ? 'approve' : 'reject';
+        await client.groupRequestParticipantsUpdate(groupJid, [participant.replace('@c.us', '@s.whatsapp.net')], action);
+        KeithLogger.info(`Silently ${action}d group join request for ${participant} in ${groupJid}`);
+    } catch (e) { KeithLogger.error('Group join-request error:', e?.message || e); }
+});
 client.ev.on('group-participants.update', async (keizzah) => {
     const settings = await getGroupEventsSettings(keizzah.id);
     if (!settings) return;
