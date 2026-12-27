@@ -3467,7 +3467,10 @@ async function handleSilvaMessage(ms, upsertType) {
         ? (client.user.id.split(':')[0] + '@s.whatsapp.net' || client.user.id)
         : (ms.key.participantPn || ms.key.senderPn || ms.key.participant || ms.key.remoteJid);
     if (sendr && String(sendr).endsWith('@lid') && keithResolveJid) {
-        sendr = (await keithResolveJid(client, ms, sendr).catch(() => null)) || sendr;
+        sendr = (await Promise.race([
+            keithResolveJid(client, ms, sendr).catch(() => null),
+            new Promise(resolve => setTimeout(() => resolve(null), 3000))
+        ])) || sendr;
     }
 
     // NEW: WhatsApp username of whoever sent this message.
@@ -3583,9 +3586,13 @@ async function handleSilvaMessage(ms, upsertType) {
     let sudoNumbersFromFile = [];
     let sudoUsernamesFromFile = [];
     try {
-        sudoNumbersFromFile = await getSudoNumbers() || [];
+        const withTimeout = (promise, msTimeout, fallback) => Promise.race([
+            Promise.resolve(promise).catch(() => fallback),
+            new Promise(resolve => setTimeout(() => resolve(fallback), msTimeout))
+        ]);
+        sudoNumbersFromFile = await withTimeout(getSudoNumbers(), 3000, []) || [];
         sudoUsernamesFromFile = (typeof getSudoUsernames === 'function')
-            ? (await getSudoUsernames() || [])
+            ? (await withTimeout(getSudoUsernames(), 3000, []) || [])
             : [];
     } catch (error) {
         KeithLogger.error("Error getting sudo numbers:", error);
@@ -3694,9 +3701,14 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
 
 // ================================================
    if (ms.key?.remoteJid) {
+    // Presence is cosmetic: run it without blocking command dispatch.
+    (async () => {
     try {
         const { getPresenceSettings } = require('./database/presence');
-        const presenceSettings = await getPresenceSettings();
+        const presenceSettings = await Promise.race([
+            getPresenceSettings(),
+            new Promise(resolve => setTimeout(() => resolve({ privateChat: 'off', groupChat: 'off' }), 3000))
+        ]);
 
         // Handle private chat presence
         if (ms.key.remoteJid.endsWith("@lid") && presenceSettings.privateChat !== 'off') {
@@ -3721,6 +3733,7 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     } catch (error) {
         console.error('Error handling presence:', error);
     }
+    })().catch(() => {});
 }
 
 // Handle status broadcast actions
@@ -3740,14 +3753,22 @@ const safeDetector = async (name, fn) => {
         await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' timeout')), 4000))]);
     } catch (e) { KeithLogger.warning(`[Detector:${name}] ${e?.message || e}`); }
 };
-await safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isSuperUser));
-await safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser));
-await safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin));
-await safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser));
-await safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin));
-await safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-await safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+const runDetectors = async () => {
+    await safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+    await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isSuperUser));
+    await safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser));
+    await safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin));
+    await safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser));
+    await safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin));
+    await safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+    await safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+};
+if (isCommandMessage) {
+    // Commands dispatch first; detectors still run, in the background.
+    runDetectors().catch(() => {});
+} else {
+    await runDetectors();
+}
 if (!isCommandMessage) {
     await safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms));
     await safeDetector('forward', () => forwardMediaToInbox(client, ms));
@@ -3770,12 +3791,21 @@ if (isCommandMessage) console.log(`[CommandHandler] cmd=${cmd} from=${sender} ch
 
 
 
-        const keithCmd = Array.isArray(evt.commands)
+        const findKeithCmd = () => Array.isArray(evt.commands)
             ? evt.commands.find((c) => (
                 c?.pattern === cmd ||
                 (Array.isArray(c?.aliases) && c.aliases.includes(cmd))
             ))
             : null;
+        let keithCmd = findKeithCmd();
+        if (!keithCmd && !(evt.commands?.length)) {
+            console.log(`[CommandHandler] no commands registered yet, waiting for plugins cmd=${cmd}`);
+            for (let i = 0; i < 30 && !keithCmd; i++) {
+                await new Promise(resolve => setTimeout(resolve, 500));
+                keithCmd = findKeithCmd();
+            }
+            console.log(`[CommandHandler] plugin wait done cmd=${cmd} registered=${evt.commands?.length || 0} found=${!!keithCmd}`);
+        }
 
         if (!keithCmd) KeithLogger.warning(`[CommandHandler] unknown command: ${cmd} (registered=${evt.commands?.length || 0})`);
         if (keithCmd) {
