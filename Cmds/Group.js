@@ -2846,78 +2846,138 @@ async (from, client, conText) => {
 });
 
 
-// Voice chat: WhatsApp/Baileys cannot start a native group voice
-// chat or inject song audio into a call. Honest fallback: create a
-// real WhatsApp voice call link for the group to join, and if a song
-// is given, send it as an audio message in the group (not in-call).
+// Voice chat: benchmark REMOTE/Keith only have .createcall ->
+// client.createCallLink('video') (Owner.js); keithbaileys exposes
+// createCallLink/rejectCall only, no VoIP engine, no voice-chat
+// (silent, vc_init) offer. Real WhatsApp voice chat is a group-call
+// offer with silence reason vc_init plus full media stack (enc keys,
+// group_info, relay, SRTP, MLow) - not in keithbaileys and not in
+// baileys-voip either (placeGroupCall rings every member;
+// groupCallNotice is notice-only, no join/start-silent method).
+// Best native initiation: use a real VoIP engine if the host app
+// provides one (client.voip / placeGroupCall / baileys-voip),
+// asking for silent voice-chat where the engine accepts it; else
+// createCallLink audio, labelled honestly as a call link (not a
+// voice chat), with in-app voice-chat instructions. Song plays
+// into the call only if a VoIP player exists, else audio message.
 keith({
   pattern: "voicechat",
   aliases: ["groupcall", "playvc", "vc"],
   category: "group",
-  description: "Start group voice chat link, optionally play a song: .voicechat <song>"
+  description: "Start group voice chat/call, optionally play a song: .voicechat <song>"
 },
 async (from, client, conText) => {
-  const { q, mek, reply, isGroup, api, botname, sender } = conText;
+  const { q, mek, reply, isGroup, api, botname, sender, groupInfo } = conText;
   if (!isGroup) return reply("❌ Voice chat command is for groups only.");
-  // Any member can trigger, bot admin or member. Anti-spam cooldown.
+  const songQuery = String(q || '').trim().replace(/^(voicechat|groupcall|playvc|vc)\s+/i, '').trim();
   const nowMs = Date.now();
   global.__voiceChatCooldowns = global.__voiceChatCooldowns || new Map();
   const cdKey = `${from}:${sender || mek?.key?.participant || ''}`;
   const last = global.__voiceChatCooldowns.get(cdKey) || 0;
   if (nowMs - last < 60000) return reply("⏳ Voice chat cooldown, try again in a minute.");
   global.__voiceChatCooldowns.set(cdKey, nowMs);
+  const withTimeout = (p, ms, label) => Promise.race([
+    p, new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' timed out')), ms))
+  ]);
   try {
     await reply("🎙️ Starting voice chat, please wait...");
-    let link = null;
-    if (typeof client.createCallLink === 'function') {
-      const token = await Promise.race([
-        client.createCallLink('audio'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('createCallLink timed out')), 20000))
-      ]).catch((e) => { console.error('voicechat createCallLink:', e); return null; });
-      if (token) link = `https://call.whatsapp.com/voice/${token}`;
+    let call = null, engine = null, voipModule = null;
+    const participants = (groupInfo?.participants || [])
+      .map(p => ({ jid: p.id || p.lid || p.jid })).filter(p => p.jid);
+    // 1) Host-provided VoIP engines (real native call initiation).
+    const attempts = [];
+    if (typeof client.voip?.startCall === 'function') {
+      attempts.push(['client.voip.startCall', () => client.voip.startCall({
+        groupJid: from, participants, silenceReason: 'vc_init', voiceChat: true, silent: true
+      })]);
     }
-    await client.sendMessage(from, {
-      text: link
-        ? `🎙️ *Group Voice Chat*\n\nTap to join the voice chat:\n${link}\n\n> *${botname || 'Silva MD'}*`
-        : "🎙️ *Group Voice Chat*\n\nWhatsApp did not give a call link. Tap the voice-chat icon at the top of this group to start it."
-    }, { quoted: mek });
-    if (q) {
-      let downloadUrl = null, videoTitle = q;
+    if (typeof client.placeGroupCall === 'function') {
+      attempts.push(['client.placeGroupCall', () => client.placeGroupCall(from, { silenceReason: 'vc_init', voiceChat: true })]);
+    }
+    if (typeof client.calls?.placeGroupCall === 'function') {
+      attempts.push(['client.calls.placeGroupCall', () => client.calls.placeGroupCall(from, { silenceReason: 'vc_init', voiceChat: true })]);
+    }
+    // 2) baileys-voip if installed in the host app (needs Baileys 7.2+;
+    //    absent on keithbaileys, require fails cleanly).
+    try { voipModule = require('baileys-voip'); } catch (_) { voipModule = null; }
+    if (voipModule?.createCallManager) {
+      attempts.push(['baileys-voip.placeGroupCall', async () => {
+        global.__silvaCallManager = global.__silvaCallManager || voipModule.createCallManager(client);
+        return global.__silvaCallManager.placeGroupCall(from, { silenceReason: 'vc_init', voiceChat: true });
+      }]);
+    }
+    for (const [name, fn] of attempts) {
       try {
-        let videoUrl;
-        if (/(youtube\.com|youtu\.be)/i.test(q)) {
-          videoUrl = q;
-        } else {
-          const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(q)}`, { timeout: 30000 });
+        call = await withTimeout(Promise.resolve().then(fn), 30000, name);
+        if (call) { engine = name; break; }
+      } catch (e) { console.error(`voicechat ${name} failed:`, e.message); }
+    }
+    console.log(`[VoiceChat] group=${from} engine=${engine || 'none'} song=${songQuery ? 'yes' : 'no'}`);
+    let link = null;
+    if (call) {
+      await client.sendMessage(from, {
+        text: `🎙️ *Voice Chat started*\n\nJoin from the call/voice-chat bar at the top of this group.\n\n> *${botname || 'Silva MD'}*`
+      }, { quoted: mek });
+    } else {
+      // Honest fallback: a call LINK is not a voice chat.
+      if (typeof client.createCallLink === 'function') {
+        const token = await withTimeout(client.createCallLink('audio'), 20000, 'createCallLink')
+          .catch((e) => { console.error('voicechat createCallLink:', e.message); return null; });
+        if (token) link = `https://call.whatsapp.com/voice/${token}`;
+      }
+      await client.sendMessage(from, {
+        text: link
+          ? `🎙️ *Group Voice Chat*\n\n⚠️ WhatsApp does not let this bot start the silent in-group voice chat directly, so here is a voice call link to join instead:\n${link}\n\nFor the real silent voice chat, any member can swipe up on the mic / tap the waveform icon at the top of this group.\n\n> *${botname || 'Silva MD'}*`
+          : "🎙️ *Group Voice Chat*\n\nWhatsApp did not give a call link. For the real silent voice chat, swipe up on the mic / tap the waveform icon at the top of this group."
+      }, { quoted: mek });
+    }
+    // Song only when a query was actually given. No-arg must never fetch.
+    if (!songQuery) return;
+    let downloadUrl = null, videoTitle = songQuery;
+    // Obed first (primary Silva API was 404ing), primary as fallback.
+    try {
+      const ytId = songQuery.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i)?.[1];
+      const obed = await axios.get(`https://apis.obedtech.co.ke/api/v1/youtube/search?q=${encodeURIComponent(ytId || songQuery)}`, { timeout: 20000 });
+      const results = obed.data?.results || [];
+      const item = (ytId && results.find(r => r.id === ytId)) || results[0];
+      if (item?.download_audio) { downloadUrl = item.download_audio; videoTitle = item.title || songQuery; }
+      if (!downloadUrl) throw new Error('Obed gave no download_audio');
+    } catch (obedError) {
+      console.error('voicechat song Obed failed, trying primary:', obedError.message);
+      try {
+        if (!api) throw new Error('primary api base not set');
+        let videoUrl = songQuery;
+        if (!/(youtube\.com|youtu\.be)/i.test(songQuery)) {
+          const searchResponse = await axios.get(`${api}/search/yts?query=${encodeURIComponent(songQuery)}`, { timeout: 30000 });
           const videos = searchResponse.data?.result;
-          if (!Array.isArray(videos) || videos.length === 0) throw new Error("Song not found on primary search");
-          videoUrl = videos[0].url;
-          videoTitle = videos[0].title;
+          if (!Array.isArray(videos) || videos.length === 0) throw new Error('Song not found on primary search');
+          videoUrl = videos[0].url; videoTitle = videos[0].title;
         }
         const downloadResponse = await axios.get(`${api}/download/audio?url=${encodeURIComponent(videoUrl)}`, { timeout: 60000 });
         downloadUrl = downloadResponse.data?.result;
-        if (!downloadUrl) throw new Error("Primary download gave no link");
-      } catch (primaryError) {
-        // Obed Tech fallback (music only): search, then download_audio link.
-        console.error("voicechat song primary failed, trying Obed fallback:", primaryError.message);
-        try {
-          const ytId = q.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i)?.[1];
-          const obed = await axios.get(`https://apis.obedtech.co.ke/api/v1/youtube/search?q=${encodeURIComponent(ytId || q)}`, { timeout: 20000 });
-          const results = obed.data?.results || [];
-          const item = (ytId && results.find(r => r.id === ytId)) || results[0];
-          if (item?.download_audio) { downloadUrl = item.download_audio; videoTitle = item.title || q; }
-        } catch (e) { console.error("voicechat Obed fallback failed:", e.message); }
-      }
-      if (!downloadUrl) return reply("❌ Could not download that song on either source.");
-      await client.sendMessage(from, {
-        audio: { url: downloadUrl },
-        mimetype: "audio/mpeg",
-        fileName: `${videoTitle}.mp3`.replace(/[^\w\s.-]/gi, '')
-      }, { quoted: mek });
-      await reply("🎵 Song sent above. Note: WhatsApp does not allow bots to play audio inside a voice chat, so it plays as an audio message in the group.");
+        if (!downloadUrl) throw new Error('Primary download gave no link');
+      } catch (e) { console.error('voicechat song primary failed:', e.message); }
     }
+    if (!downloadUrl) return reply('❌ Could not download that song on either source.');
+    // Play into the call if a VoIP player exists, else audio message.
+    let playedInCall = false;
+    if (call && voipModule?.createAudioPlayer && voipModule?.createAudioResource && typeof call.subscribe === 'function') {
+      try {
+        const player = voipModule.createAudioPlayer();
+        call.subscribe(player);
+        player.play(voipModule.createAudioResource(downloadUrl));
+        playedInCall = true;
+      } catch (e) { console.error('voicechat in-call play failed:', e.message); }
+    }
+    if (playedInCall) return reply(`🎵 Now playing in the voice chat: *${videoTitle}*`);
+    await client.sendMessage(from, {
+      audio: { url: downloadUrl },
+      mimetype: 'audio/mpeg',
+      fileName: `${videoTitle}.mp3`.replace(/[^\w\s.-]/gi, '')
+    }, { quoted: mek });
+    await reply('🎵 Song sent above as an audio message. Bots cannot play audio inside a WhatsApp voice chat on this library, so it does not play in-call.');
   } catch (error) {
-    console.error("voicechat error:", error);
+    console.error('voicechat error:', error);
     reply(`❌ Voice chat failed: ${error.message}`);
   }
 });

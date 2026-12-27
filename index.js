@@ -2268,7 +2268,10 @@ function createStatusReactor(client, {
         if (pnRecipients.length) {
             try { await client.getUSyncDevices(pnRecipients, false, false); } catch (_) {}
         }
-        const recipients = [...new Set([accountJid(target), accountJid(self)].filter(Boolean))];
+        // Never usync bare @lid recipients: that is the assertSessions
+        // 500 path. PN usync above already stores the LID mapping.
+        const recipients = pnRecipients;
+        if (!recipients.length) return;
         const devices = await client.getUSyncDevices(recipients, false, false);
         const jids = devices.map(device => {
             if (device.jid) {
@@ -2315,7 +2318,7 @@ function createStatusReactor(client, {
         const ownPn = accountJid(client.user?.id);
         const ownLid = accountJid(client.user?.lid);
         if ([ownPn, ownLid].filter(Boolean).includes(author) || recipient === ownPn || recipient === ownLid) return;
-        const formats = ['keith-lid-list', 'old-pn-clean', 'keith-lid-list'];
+        const formats = ['old-participant-clean', 'keith-lid-list', 'old-participant-clean'];
         for (let attempt = 1; attempt <= formats.length && !stopped; attempt++) {
             const format = formats[attempt - 1];
             let acknowledgement;
@@ -2332,20 +2335,37 @@ function createStatusReactor(client, {
                 target = await routingJid(target);
                 self = await routingJid(self);
                 if (!targetPn && target.endsWith('@lid')) {
-                    targetPn = phoneJid(accountJid(await client.getPNForLID?.(target).catch(() => null)) ||
-                        accountJid(await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null)));
+                    // keithResolveJid is the benchmark LID->PN resolver;
+                    // getPNForLID alone returned nothing on Silva (pn=none
+                    // in logs, PN attempt skipped, LID list 500'd).
+                    const resolved = [];
+                    if (typeof keithResolveJid === 'function') {
+                        resolved.push(await keithResolveJid(client, { key }, target).catch(() => null));
+                    }
+                    resolved.push(await client.getPNForLID?.(target).catch(() => null));
+                    resolved.push(await client.signalRepository?.lidMapping?.getPNForLID?.(target).catch(() => null));
+                    for (const value of resolved) {
+                        targetPn = phoneJid(value?.pn || value?.jid || value?.phoneNumber || value);
+                        if (targetPn) break;
+                    }
                     if (targetPn) record.pn = targetPn;
+                    console.log(`[AutoStatus:like] pn-resolve author=${author} target=${target} pn=${targetPn || 'none'}`);
                 }
                 if (targetPn && target.endsWith('@lid')) {
                     try { await client.signalRepository?.lidMapping?.storeLIDPNMappings?.([{ lid: target, pn: targetPn }]); } catch (_) {}
                 }
-                const usePn = format === 'old-pn-clean';
-                if (usePn && !targetPn) { console.log(`[AutoStatus:like] attempt=${attempt} format=${format} skipped=no-pn author=${author}`); continue; }
-                const list = usePn ? [...new Set([targetPn, ownPn].filter(Boolean))]
+                // Old Keith/Alpha variant exactly: participantToUse =
+                // participantPn || participant, clean key, list
+                // [participantToUse, selfPN]. Never skip when PN is
+                // unknown, and never put self as bare @lid (assertSessions
+                // bundle fetch for bare LIDs is the 500).
+                const usePn = format === 'old-participant-clean';
+                const participantToUse = targetPn || target;
+                const list = usePn ? [...new Set([participantToUse, ownPn].filter(Boolean))]
                     : [...new Set([target, self])];
                 if (list.length < 1 || list[0] === list[1]) return;
                 const reactKey = usePn
-                    ? { remoteJid: STATUS_JID, id: key.id, fromMe: false, participant: targetPn }
+                    ? { remoteJid: STATUS_JID, id: key.id, fromMe: false, participant: participantToUse }
                     : { ...key };
                 const messageId = usePn ? randomBytes(16).toString('hex').toUpperCase() : record.messageId;
                 const emojis = String(settings.statusLikeEmojis || '💚').split(',').map(e => e.trim()).filter(Boolean);
@@ -2461,7 +2481,7 @@ function createStatusReactor(client, {
 function attachStatusStanzaListener(client, handlers = []) {
     if (typeof client.ws?.on !== 'function') return () => {};
     const onStatus = node => {
-        console.log(`[AutoStatus] CB:status stanza received id=${node?.attrs?.id || 'unknown'} participant=${node?.attrs?.participant || node?.attrs?.from || 'unknown'}`);
+        console.log(`[AutoStatus] CB:status stanza received id=${node?.attrs?.id || 'unknown'} participant=${node?.attrs?.participant || node?.attrs?.from || 'unknown'} attrs=${Object.keys(node?.attrs || {}).join(',')}`);
         for (const handler of handlers) {
             try {
                 const result = handler?.handleStatusStanza?.(node);
