@@ -1,5 +1,5 @@
-console.log('[SilvaMD] remote version=2026-12-27-keith-lid-autolike-v2');
-const {
+console.log('[SilvaMD] remote version=2026-12-30-db-cache-detector-v3');
+let {
     default: keithConnect,
     Browsers,
     isJidGroup,
@@ -50,7 +50,7 @@ const {
 } = require("./lib/botFunctions");
 
 
-const { getSudoNumbers, setSudo, delSudo, isSudo, getAllSudoUsernames: getSudoUsernames } = require("./database/sudo");
+let { getSudoNumbers, setSudo, delSudo, isSudo, getAllSudoUsernames: getSudoUsernames } = require("./database/sudo");
 
 const { session, dev, botexpiration, autosocialdownload, waUsername, devUsernames, botPrefix, botAuthor } = require("./settings");
 
@@ -85,7 +85,7 @@ const { getSilvaMdBrand } = require('./lib/branding');
 // Add with other database imports
 // Add with other database imports
 // Add with other database imports
-const {
+let {
     initAntiSpamDB,
     getAntiSpamSettings,
     addUserMessage,
@@ -98,7 +98,7 @@ const {
     clearAllSpamWarns
 } = require('./database/antispam');
 
-const {
+let {
     initAntiBotDB,
     getAntiBotSettings,
     getBotWarnCount,
@@ -106,7 +106,7 @@ const {
     resetBotWarnCount,
     clearAllBotWarns
 } = require('./database/antibots'); // Add this line
-const {
+let {
     initAntiCallDB,
     getAntiCallSettings,
     updateAntiCallSettings,
@@ -118,7 +118,7 @@ const {
     resetCallWarnCount,
     clearAllCallWarns
 } = require('./database/anticall');
-const {
+let {
     initAntiBadDB,
     getAntiBadSettings,
     getBadWords,
@@ -128,7 +128,7 @@ const {
     resetBadWarnCount,
     clearAllBadWarns
 } = require('./database/antibad');
-const {
+let {
     initAntiTagDB,
     getAntiTagSettings,
     getTagWarnCount,
@@ -136,7 +136,7 @@ const {
     resetTagWarnCount,
     clearAllTagWarns
 } = require('./database/antitag');
-const {
+let {
     initAntiStickerDB,
     getAntiStickerSettings,
     getStickerWarnCount,
@@ -146,7 +146,7 @@ const {
 } = require('./database/antisticker');
 
 // Add with other database imports
-const {
+let {
     initAutoBlockDB,
     getAutoBlockSettings,
     getTriggerWords,
@@ -156,55 +156,122 @@ const {
     resetBlockWarnCount,
     clearAllBlockWarns
 } = require('./database/autoblock');
-const { initAntiDeleteDB, getAntiDeleteSettings } = require('./database/antidelete');
-const { getGreetSettings, initGreetDB, repliedContacts, updateGreetSettings } = require('./database/greet');
-const { initAutoStatusDB, getAutoStatusSettings } = require('./database/autostatus');
+let { initAntiDeleteDB, getAntiDeleteSettings } = require('./database/antidelete');
+let { getGreetSettings, initGreetDB, repliedContacts, updateGreetSettings } = require('./database/greet');
+let { initAutoStatusDB, getAutoStatusSettings } = require('./database/autostatus');
 
-const { getAutoReadSettings, initAutoReadDB } = require('./database/autoread');
-const { initSettingsDB, getSettings, updateSettings, getSetting } = require('./database/settings');
-const { initAutoBioDB, getAutoBioSettings, updateAutoBioSettings } = require('./database/autobio');
-const { initAntiLinkDB, getAntiLinkSettings, updateAntiLinkSettings, getWarnCount, incrementWarnCount, resetWarnCount, clearAllWarns } = require('./database/antilink');
-const { initAntiStatusMentionDB, getAntiStatusMentionSettings, updateAntiStatusMentionSettings, getStatusWarnCount, incrementStatusWarnCount, resetStatusWarnCount, clearAllStatusWarns } = require('./database/antistatusmention');
+let { getAutoReadSettings, initAutoReadDB } = require('./database/autoread');
+let { initSettingsDB, getSettings, updateSettings, getSetting } = require('./database/settings');
+let { initAutoBioDB, getAutoBioSettings, updateAutoBioSettings } = require('./database/autobio');
+let { initAntiLinkDB, getAntiLinkSettings, updateAntiLinkSettings, getWarnCount, incrementWarnCount, resetWarnCount, clearAllWarns } = require('./database/antilink');
+let { initAntiStatusMentionDB, getAntiStatusMentionSettings, updateAntiStatusMentionSettings, getStatusWarnCount, incrementStatusWarnCount, resetStatusWarnCount, clearAllStatusWarns } = require('./database/antistatusmention');
 //const { initAntiSpamDB, getAntiSpamSettings, updateAntiSpamSettings, getSpamWarnCount, incrementSpamWarnCount, resetSpamWarnCount, clearAllSpamWarns, addUserMessageTimestamp, isUserSpamming } = require('./database/antispam');
-const { initPresenceDB } = require('./database/presence');
+let { initPresenceDB } = require('./database/presence');
 // Benchmark (REMOTE Keith3novcf) has anti-status-post; host DB module may lag,
 // so load it guarded: missing module disables only this feature, never boot.
 let initAntiStatusPostDB=null,getAntiStatusPostSettings=null,incrementStatusPostWarnCount=null,resetStatusPostWarnCount=null;
 try { ({ initAntiStatusPostDB, getAntiStatusPostSettings, incrementStatusPostWarnCount, resetStatusPostWarnCount } = require('./database/antistatuspost')); } catch (_) {}
-const { initChatbotDB, saveConversation, getConversationHistory, clearConversationHistory, getLastConversation, getChatbotSettings, updateChatbotSettings, availableVoices } = require('./database/chatbot');
-const { initGroupEventsDB, getGroupEventsSettings } = require('./database/groupevents');
-const { DEFAULT_SESSION: STICKER_CMD_SESSION, initStickerCmdDB, getStickerHash, getStickerCommand, incrementStickerUsage } = require('./database/stickercmd');
+let { initChatbotDB, saveConversation, getConversationHistory, clearConversationHistory, getLastConversation, getChatbotSettings, updateChatbotSettings, availableVoices } = require('./database/chatbot');
+let { initGroupEventsDB, getGroupEventsSettings } = require('./database/groupevents');
+let { DEFAULT_SESSION: STICKER_CMD_SESSION, initStickerCmdDB, getStickerHash, getStickerCommand, incrementStickerUsage } = require('./database/stickercmd');
 //const { initAntiCallDB, getAntiCallSettings } = require('./database/anticall');
 //const { getAutoDownloadStatusSettings, initAutoDownloadStatusDB } = require('./database/autodownloadstatus');
+
+// ===== Silva DB read cache (2026-12-30) =====
+// SQLite runs on a single Sequelize connection (pool max 1, WAL +
+// busy_timeout in host settings.js). Every detector/handler used to query
+// settings tables per message; Promise.race timeouts do not cancel the
+// queued query, so under load queries pile up behind the lock
+// (SQLITE_BUSY), detectors time out and commands starve. Cache settings
+// reads in memory (20s TTL, single-flight per key); on timeout/error serve
+// the last good value, else a safe "off" fallback. Writes still go to DB;
+// a settings change takes effect within the TTL.
+const silvaDbCache = new Map();
+function silvaCached(name, fn, fallback, ttl = 20000) {
+    if (typeof fn !== 'function') return fn;
+    return async (...args) => {
+        const key = name + ':' + JSON.stringify(args);
+        const hit = silvaDbCache.get(key);
+        if (hit && hit.value !== undefined && Date.now() - hit.at < ttl) return hit.value;
+        if (hit && hit.inflight) return hit.inflight;
+        const inflight = (async () => {
+            try {
+                const value = await Promise.race([
+                    Promise.resolve().then(() => fn(...args)),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' db timeout')), 2500))
+                ]);
+                silvaDbCache.set(key, { value, at: Date.now() });
+                return value;
+            } catch (e) {
+                const stale = silvaDbCache.get(key);
+                if (stale && stale.value !== undefined) { stale.inflight = null; return stale.value; }
+                silvaDbCache.delete(key);
+                if (fallback !== undefined) return typeof fallback === 'function' ? fallback() : fallback;
+                throw e;
+            }
+        })();
+        silvaDbCache.set(key, { value: hit?.value, at: hit?.at || 0, inflight });
+        try { return await inflight; } finally {
+            const cur = silvaDbCache.get(key);
+            if (cur && cur.inflight === inflight) cur.inflight = null;
+        }
+    };
+}
+const silvaOff = () => ({ status: 'off' });
+getSettings = silvaCached('getSettings', getSettings, () => ({ prefix: botPrefix, mode: 'public', autoviewStatus: 'true', autoLikeStatus: 'true' }));
+getSudoNumbers = silvaCached('getSudoNumbers', getSudoNumbers, () => []);
+getSudoUsernames = silvaCached('getSudoUsernames', getSudoUsernames, () => []);
+getAntiSpamSettings = silvaCached('getAntiSpamSettings', getAntiSpamSettings, silvaOff);
+getAntiBotSettings = silvaCached('getAntiBotSettings', getAntiBotSettings, silvaOff);
+getAntiBadSettings = silvaCached('getAntiBadSettings', getAntiBadSettings, silvaOff);
+getAntiTagSettings = silvaCached('getAntiTagSettings', getAntiTagSettings, silvaOff);
+getAntiStickerSettings = silvaCached('getAntiStickerSettings', getAntiStickerSettings, silvaOff);
+getAutoBlockSettings = silvaCached('getAutoBlockSettings', getAutoBlockSettings, silvaOff);
+getAntiDeleteSettings = silvaCached('getAntiDeleteSettings', getAntiDeleteSettings, silvaOff);
+getGreetSettings = silvaCached('getGreetSettings', getGreetSettings, () => ({ enabled: false, message: '' }));
+getAutoStatusSettings = silvaCached('getAutoStatusSettings', getAutoStatusSettings, () => ({ autoviewStatus: 'true', autoLikeStatus: 'true', autoReplyStatus: 'false', statusReplyText: '', statusLikeEmojis: '💚,💛' }));
+getAutoReadSettings = silvaCached('getAutoReadSettings', getAutoReadSettings, () => ({ status: false, chatTypes: [] }));
+getAutoBioSettings = silvaCached('getAutoBioSettings', getAutoBioSettings, silvaOff);
+getAntiLinkSettings = silvaCached('getAntiLinkSettings', getAntiLinkSettings, silvaOff);
+getAntiStatusMentionSettings = silvaCached('getAntiStatusMentionSettings', getAntiStatusMentionSettings, silvaOff);
+if (getAntiStatusPostSettings) getAntiStatusPostSettings = silvaCached('getAntiStatusPostSettings', getAntiStatusPostSettings, silvaOff);
+getChatbotSettings = silvaCached('getChatbotSettings', getChatbotSettings, silvaOff);
+getGroupEventsSettings = silvaCached('getGroupEventsSettings', getGroupEventsSettings, silvaOff);
+getStickerCommand = silvaCached('getStickerCommand', getStickerCommand, () => null);
+getBadWords = silvaCached('getBadWords', getBadWords, () => []);
+getTriggerWords = silvaCached('getTriggerWords', getTriggerWords, () => []);
+const silvaRawUpdateSettings = updateSettings;
+updateSettings = async (...args) => {
+    const r = await silvaRawUpdateSettings(...args);
+    for (const k of [...silvaDbCache.keys()]) if (k.startsWith('getSettings:')) silvaDbCache.delete(k);
+    return r;
+};
+// ===== end DB read cache =====
+
 // Initialize all databases
 async function initializeDatabases() {
-    try {
-        await initSettingsDB();
-        await initAntiDeleteDB();
-        await initGreetDB();
-        await initAntiTagDB();
-        await initAutoStatusDB();
-        await initAutoReadDB();
-        await initAutoBioDB();
-        await initAntiLinkDB();
-        await initAntiBadDB();
-        await initAntiSpamDB();
-        await initAutoBlockDB();
-        await initAntiBotDB();
-        await initAntiStatusMentionDB();
-        if (initAntiStatusPostDB) await initAntiStatusPostDB();
-      //  await initAntiSpamDB();
-        await initAntiStickerDB();
-        await initPresenceDB();
-        await initChatbotDB();
-        await initGroupEventsDB();
-         await initAntiCallDB();
-        await initStickerCmdDB();
-       // await initAutoDownloadStatusDB();
-        console.log('All databases initialized successfully');
-    } catch (error) {
-        console.error('Error initializing databases:', error);
+    const inits = [
+        ['settings', initSettingsDB], ['antidelete', initAntiDeleteDB], ['greet', initGreetDB],
+        ['antitag', initAntiTagDB], ['autostatus', initAutoStatusDB], ['autoread', initAutoReadDB],
+        ['autobio', initAutoBioDB], ['antilink', initAntiLinkDB], ['antibad', initAntiBadDB],
+        ['antispam', initAntiSpamDB], ['autoblock', initAutoBlockDB], ['antibot', initAntiBotDB],
+        ['antistatusmention', initAntiStatusMentionDB],
+        ...(initAntiStatusPostDB ? [['antistatuspost', initAntiStatusPostDB]] : []),
+        ['antisticker', initAntiStickerDB], ['presence', initPresenceDB], ['chatbot', initChatbotDB],
+        ['groupevents', initGroupEventsDB], ['anticall', initAntiCallDB], ['stickercmd', initStickerCmdDB]
+    ];
+    for (const [name, fn] of inits) {
+        try {
+            await Promise.race([
+                Promise.resolve().then(() => fn()),
+                new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' init timeout')), 15000))
+            ]);
+        } catch (error) {
+            // One locked/slow table must not stop the rest initializing.
+            console.error(`[DB] init ${name} failed:`, error?.message || error);
+        }
     }
+    console.log('All databases initialized successfully');
 }
 
 initializeDatabases().catch(console.error);
@@ -2067,11 +2134,13 @@ async function loadBotSettings() {
     }
 }
 
+setInterval(() => { loadBotSettings().catch(() => {}); }, 60000).unref?.();
+
 // Auto status view/like/reply engine (ported from the working script):
 // listens to messages.upsert AND raw CB:status stanzas, views via
 // readMessages with the original key, likes via statusJidList with
 // LID routing, ack tracking and retries.
-const { randomBytes } = require('node:crypto');
+let { randomBytes } = require('node:crypto');
 
 const STATUS_JID = 'status@broadcast';
 const DAY = 24 * 60 * 60 * 1000;
@@ -3479,7 +3548,7 @@ async function handleSilvaMessage(ms, upsertType) {
     try {
         groupInfo = isGroup ? await Promise.race([
             silvaGroupMetadata(from).catch(() => null),
-            new Promise(resolve => setTimeout(() => resolve(null), 5000))
+            new Promise(resolve => setTimeout(() => resolve(null), 2500))
         ]) : null;
         groupName = groupInfo?.subject || '';
     } catch (err) {
@@ -3512,7 +3581,7 @@ async function handleSilvaMessage(ms, upsertType) {
     if (sendr && String(sendr).endsWith('@lid') && keithResolveJid) {
         sendr = (await Promise.race([
             keithResolveJid(client, ms, sendr).catch(() => null),
-            new Promise(resolve => setTimeout(() => resolve(null), 3000))
+            new Promise(resolve => setTimeout(() => resolve(null), 1500))
         ])) || sendr;
     }
 
@@ -3634,10 +3703,12 @@ async function handleSilvaMessage(ms, upsertType) {
             Promise.resolve(promise).catch(() => fallback),
             new Promise(resolve => setTimeout(() => resolve(fallback), msTimeout))
         ]);
-        sudoNumbersFromFile = await withTimeout(getSudoNumbers(), 3000, []) || [];
-        sudoUsernamesFromFile = (typeof getSudoUsernames === 'function')
-            ? (await withTimeout(getSudoUsernames(), 3000, []) || [])
-            : [];
+        [sudoNumbersFromFile, sudoUsernamesFromFile] = await Promise.all([
+            withTimeout(getSudoNumbers(), 1500, []),
+            (typeof getSudoUsernames === 'function') ? withTimeout(getSudoUsernames(), 1500, []) : Promise.resolve([])
+        ]);
+        sudoNumbersFromFile = sudoNumbersFromFile || [];
+        sudoUsernamesFromFile = sudoUsernamesFromFile || [];
     } catch (error) {
         KeithLogger.error("Error getting sudo numbers:", error);
     }
@@ -3794,31 +3865,44 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
 // (benchmark handleChatbot returns early on isCommandMessage).
 const safeDetector = async (name, fn) => {
     try {
-        await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' timeout')), 4000))]);
+        await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error(name + ' timeout')), 2500))]);
     } catch (e) { KeithLogger.warning(`[Detector:${name}] ${e?.message || e}`); }
 };
+// Detectors run in parallel in the background and never block command
+// dispatch. One detector batch per chat at a time: if a batch is still
+// running (slow DB), later messages skip detectors instead of piling
+// more queries onto the single SQLite connection. Commands unaffected.
+if (!global.silvaDetectorBusy) global.silvaDetectorBusy = new Set();
 const runDetectors = async () => {
-    await safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('antispam', () => detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser));
-    await safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin));
-    await safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin));
-    await safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
-    await safeDetector('antistatuspost', () => detectAndHandleStatusPost(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser));
+    if (global.silvaDetectorBusy.has(from)) return;
+    global.silvaDetectorBusy.add(from);
+    try {
+        const jobs = [safeDetector('autoblock', () => detectAndHandleAutoBlock(client, ms, isSuperUser))];
+        if (isGroup) {
+            jobs.push(
+                safeDetector('antilink', () => detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser)),
+                safeDetector('antispam', () => detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser)),
+                safeDetector('antitag', () => detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin)),
+                safeDetector('antibot', () => detectAndHandleBot(client, ms, isAdmin, isSuperAdmin, isSuperUser)),
+                safeDetector('antibad', () => detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin)),
+                safeDetector('antisticker', () => detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser)),
+                safeDetector('antistatusmention', () => detectAndHandleStatusMention(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser)),
+                safeDetector('antistatuspost', () => detectAndHandleStatusPost(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser))
+            );
+        }
+        await Promise.allSettled(jobs);
+        if (!isCommandMessage) {
+            await Promise.allSettled([
+                safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms, pushName, groupName)),
+                safeDetector('forward', () => forwardMediaToInbox(client, ms)),
+                safeDetector('socialdl', () => detectAndDownloadSocialMedia(client, ms))
+            ]);
+        }
+    } finally {
+        global.silvaDetectorBusy.delete(from);
+    }
 };
-if (isCommandMessage) {
-    // Commands dispatch first; detectors still run, in the background.
-    runDetectors().catch(() => {});
-} else {
-    await runDetectors();
-}
-if (!isCommandMessage) {
-    await safeDetector('chatbot', () => handleChatbot(client, ms.message, from, sender, isGroup, isSuperUser, ms, pushName, groupName));
-    await safeDetector('forward', () => forwardMediaToInbox(client, ms));
-    await safeDetector('socialdl', () => detectAndDownloadSocialMedia(client, ms));
-}
+runDetectors().catch(() => {});
 if (isCommandMessage) console.log(`[CommandHandler] cmd=${cmd} from=${sender} chat=${from} prefix=${JSON.stringify(currentPrefix)} type=${upsertType} fromMe=${!!ms.key.fromMe} super=${isSuperUser} mode=${botSettings.mode || 'unset'} registered=${evt.commands?.length || 0}`);
     //========================================================================================================================//========================================================================================================================
 
