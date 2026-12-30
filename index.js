@@ -1,4 +1,4 @@
-console.log('[SilvaMD] remote version=2026-12-30-db-cache-detector-v3');
+console.log('[SilvaMD] remote version=2026-12-30-log-trim-v4');
 let {
     default: keithConnect,
     Browsers,
@@ -2116,8 +2116,7 @@ async function loadBotSettings() {
         botSettings.author = botAuthor;
         botSettings.botname = runtimeSilvaMdBrand;
         botSettings.packname = runtimeSilvaMdBrand;
-        KeithLogger.success('Bot settings loaded from database');
-        KeithLogger.info(`Fancy Silva branding active: ${runtimeSilvaMdBrand}`);
+        if (loadBotSettings._brand !== runtimeSilvaMdBrand) { loadBotSettings._brand = runtimeSilvaMdBrand; console.log(`[Settings] loaded brand=${runtimeSilvaMdBrand}`); }
     } catch (error) {
         KeithLogger.error('Error loading bot settings:', error);
         // Fallback to original settings.js values
@@ -2724,47 +2723,37 @@ async function startKeith() {
             console.log('[CommandHandler] ev.buffer disabled (Silva session)');
         }
 
-        // [WA-EVENT] raw event diagnostics. Set DEBUG_EVENTS=true on the host to log
-        // every event WhatsApp delivers, so we can confirm whether status broadcasts
-        // arrive at all. Secrets and media payloads are never printed.
+        // [WA-EVENT] summary-only diagnostics (DEBUG_EVENTS=true). Never log
+        // payloads: no message bodies, media keys, message secrets or creds.
         if (String(process.env.DEBUG_EVENTS || '').trim().toLowerCase() === 'true') {
             const evOriginalEmit = client.ev.emit.bind(client.ev);
+            const skipEvents = new Set(['creds.update','chats.update','contacts.update','message-receipt.update','messages.update','presence.update']);
             client.ev.emit = (eventName, ...eventArgs) => {
                 try {
-                    if (eventName === 'creds.update') {
-                        console.log('[WA-EVENT] creds.update: (redacted)');
-                    } else {
-                        const serialized = JSON.stringify(eventArgs, (key, value) => {
-                            if (value && (value.type === 'Buffer' || value instanceof Uint8Array)) {
-                                const size = value.data ? value.data.length : value.length;
-                                return `[binary data, ${size} bytes]`;
-                            }
-                            if (typeof value === 'string' && value.length > 300) {
-                                return `${value.slice(0, 300)}...`;
-                            }
-                            return value;
-                        });
-                        const truncated = serialized.length > 1500
-                            ? `${serialized.slice(0, 1500)}... (truncated)`
-                            : serialized;
-                        console.log(`[WA-EVENT] ${eventName}: ${truncated}`);
-
+                    if (!skipEvents.has(eventName)) {
                         if (eventName === 'messages.upsert') {
                             const msgs = eventArgs[0]?.messages || [];
                             msgs.forEach((m, i) => {
                                 const jid = m?.key?.remoteJid || 'unknown';
                                 const sender = m?.key?.participantPn || m?.key?.participant || m?.key?.senderPn || 'none';
                                 const types = Object.keys(m?.message || {}).join(',') || 'empty';
-                                console.log(`[WA-EVENT] messages.upsert[${i}] remoteJid=${jid} sender=${sender} messageTypes=${types}${jid === 'status@broadcast' ? '  <<< STATUS BROADCAST ARRIVED' : ''}`);
+                                console.log(`[WA-EVENT] messages.upsert[${i}] remoteJid=${jid} sender=${sender} types=${types}`);
                             });
+                        } else if (eventName === 'messages.reaction') {
+                            const r = eventArgs[0]?.[0];
+                            console.log(`[WA-EVENT] messages.reaction remoteJid=${r?.key?.remoteJid || 'unknown'} participant=${r?.key?.participant || 'none'}`);
+                        } else {
+                            const arg = eventArgs[0];
+                            const count = Array.isArray(arg) ? arg.length : (arg && typeof arg === 'object' ? Object.keys(arg).length : 0);
+                            console.log(`[WA-EVENT] ${eventName} count=${count}`);
                         }
                     }
                 } catch (e) {
-                    console.log(`[WA-EVENT] failed to serialize ${eventName}: ${e.message}`);
+                    console.log(`[WA-EVENT] summary failed ${eventName}: ${e.message}`);
                 }
                 return evOriginalEmit(eventName, ...eventArgs);
             };
-            KeithLogger.warning('Diagnostic mode ON: every WhatsApp event is being logged as [WA-EVENT]');
+            console.log('[WA-EVENT] summary diagnostics ON (payloads never logged)');
         }
 
         // Store LID <-> phone-number JID mappings whenever WhatsApp provides one.
@@ -3456,7 +3445,7 @@ async function handleSilvaMessage(ms, upsertType) {
                   ms.message?.stickerMessage ? '[Sticker]' : '')
         };
 
-        KeithLogger.logMessage(logData);
+        console.log(`[Msg] chat=${logData.chat} sender=${logData.sender} type=${logData.mtype || '-'} text=${String(logData.text || '').slice(0, 120)}`);
     } catch (logError) {
         KeithLogger.warning("Failed to log message:", logError);
     }
